@@ -38,6 +38,7 @@ func (s *server) handleMetadataRequest(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return nil, err
 		}
+		defer cache.PutBuf(imageBytes)
 		out, err := s.mediaProcessor.ProcessMetadataRequest(imageBytes, params)
 		if err != nil {
 			return nil, err
@@ -55,4 +56,5 @@ func (s *server) handleMetadataRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(out)
+	cache.PutBuf(out)
 }

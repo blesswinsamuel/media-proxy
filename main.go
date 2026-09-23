@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
@@ -41,6 +42,14 @@ func main() {
 	config.Validate()
 
 	// Set up libvips concurrency level
+	if limit, err := config.MemLimitBytes(); err != nil {
+		log.Warn().Err(err).Msg("failed to parse go-mem-limit, ignoring")
+	} else if limit > 0 {
+		debug.SetMemoryLimit(limit)
+		log.Info().Msgf("Go soft memory limit set to %d bytes", limit)
+	}
+	log.Info().Int("concurrency", config.VipsConcurrency).Msg("Setting libvips concurrency level")
+	debugEnabled := config.LogLevel == "debug" || config.LogLevel == "trace"
 	vips.LoggingSettings(func(messageDomain string, messageLevel vips.LogLevel, message string) {
 		var messageLevelDescription string
 		switch messageLevel {
@@ -61,7 +70,7 @@ func main() {
 	}, vips.LogLevelWarning)
 	vips.Startup(&vips.Config{
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-concurrency-set
-		ConcurrencyLevel: 4,
+		ConcurrencyLevel: config.VipsConcurrency,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-files
 		MaxCacheFiles: 0,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-mem
@@ -69,10 +78,10 @@ func main() {
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max
 		MaxCacheSize: 100,
 		// https://www.libvips.org/API/current/libvips-vips.html#vips-leak-set
-		ReportLeaks: true,
+		ReportLeaks: debugEnabled,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-trace
 		// CacheTrace       :
-		CollectStats: true,
+		CollectStats: debugEnabled,
 	})
 	defer vips.Shutdown()
 
@@ -92,7 +101,10 @@ func main() {
 		resultCache = cache.NewNoopCache()
 	}
 
-	mediaProcessor := mediaprocessor.NewMediaProcessor()
+	mediaProcessor := mediaprocessor.NewMediaProcessor(mediaprocessor.MediaProcessorConfig{
+		AvifEffort:  config.AvifEffort,
+		AvifQuality: config.AvifQuality,
+	})
 	loader := loader.NewHTTPLoader(config.BaseURL)
 
 	server := server.NewServer(server.ServerConfig{

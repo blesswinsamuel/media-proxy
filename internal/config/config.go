@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -44,6 +45,11 @@ type Config struct {
 	Secret            string  `long:"secret" env:"SECRET" default:"" description:"Secret"`
 
 	Concurrency int `long:"concurrency" env:"CONCURRENCY" default:"8" description:"Concurrency"`
+
+	VipsConcurrency int `long:"vips-concurrency" env:"VIPS_CONCURRENCY" default:"1" description:"libvips concurrency level (threads per image operation)"`
+	GoMemLimit      string `long:"go-mem-limit" env:"GOMEMLIMIT" default:"" description:"Go soft memory limit, e.g. 512MiB (sets GOMEMLIMIT)"`
+	AvifEffort      int    `long:"avif-effort" env:"AVIF_EFFORT" default:"2" description:"AVIF encode effort (0=fastest, 9=slowest)"`
+	AvifQuality     int    `long:"avif-quality" env:"AVIF_QUALITY" default:"80" description:"AVIF quality (1-100)"`
 }
 
 // ParseConfig parses and validates provided configuration into a config object
@@ -103,6 +109,45 @@ func handleFlagError(err error) error {
 	}
 
 	return err
+}
+
+// ParseBytesValue parses a byte size string like "512MiB", "1GiB" or "1048576"
+func ParseBytesValue(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty byte size")
+	}
+	multiplier := int64(1)
+	numStr := s
+	suffixes := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10},
+		{"GB", 1e9}, {"MB", 1e6}, {"KB", 1e3},
+		{"G", 1 << 30}, {"M", 1 << 20}, {"K", 1 << 10}, {"B", 1},
+	}
+	upper := strings.ToUpper(s)
+	for _, suf := range suffixes {
+		if strings.HasSuffix(upper, strings.ToUpper(suf.suffix)) {
+			multiplier = suf.mult
+			numStr = strings.TrimSpace(s[:len(s)-len(suf.suffix)])
+			break
+		}
+	}
+	num, err := strconv.ParseFloat(numStr, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid byte size %q: %w", s, err)
+	}
+	return int64(num * float64(multiplier)), nil
+}
+
+// MemLimitBytes parses the GoMemLimit config value into bytes. Returns 0 if unset.
+func (c *Config) MemLimitBytes() (int64, error) {
+	if c.GoMemLimit == "" {
+		return 0, nil
+	}
+	return ParseBytesValue(c.GoMemLimit)
 }
 
 // Validate validates a config object

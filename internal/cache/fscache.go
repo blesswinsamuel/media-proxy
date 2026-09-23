@@ -38,6 +38,24 @@ func NewFsCache(cachePath string) Cache {
 
 // Get gets the file from local filesystem
 func (c *FsCache) Get(key string) ([]byte, error) {
+	file, err := c.open(key)
+	if err != nil {
+		return nil, err
+	}
+	if file == nil {
+		return nil, nil
+	}
+	defer file.Close()
+	return ReadAllPooled(file)
+}
+
+// GetStream returns an open file handle for the cached entry, or nil if the
+// entry does not exist. Reading is streamed; no full-buffer allocation.
+func (c *FsCache) GetStream(key string) (io.ReadSeekCloser, error) {
+	return c.open(key)
+}
+
+func (c *FsCache) open(key string) (*os.File, error) {
 	filePath := filepath.Join(c.cachePath, key)
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -46,8 +64,7 @@ func (c *FsCache) Get(key string) ([]byte, error) {
 		}
 		return nil, err
 	}
-	defer file.Close()
-	return io.ReadAll(file)
+	return file, nil
 }
 
 // Put puts a file into the filesystem cache

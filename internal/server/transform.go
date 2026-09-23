@@ -53,11 +53,24 @@ func (s *server) handleTransformRequest(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	// Fast path: stream a cached result straight from disk without buffering
+	resultKeyHashed := cache.Sha256Hash(info.MediaPath + "?" + params.String())
+	if reader, err := s.resultCache.GetStream(resultKeyHashed); err != nil {
+		log.Warn().Err(err).Msg("Failed to open cached result")
+	} else if reader != nil {
+		if serveCachedResult(w, r, reader) {
+			return
+		}
+	}
+
 	out, err := cache.GetCachedOrFetch(s.resultCache, info.MediaPath+"?"+params.String(), func() ([]byte, error) {
 		imageBytes, err := s.getOriginalImage(ctx, info.MediaPath)
 		if err != nil {
 			return nil, err
 		}
+		// imageBytes is copied into the output by the processor, so it can be
+		// released to the buffer pool when the closure returns
+		defer cache.PutBuf(imageBytes)
 		if params.OutputFormat == "" {
 			params.OutputFormat = "png"
 		}
@@ -82,6 +95,7 @@ func (s *server) handleTransformRequest(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	w.Write(out)
+	cache.PutBuf(out)
 }
 
 func parseTransformQuery(query url.Values) (*mediaprocessor.TransformOptions, error) {

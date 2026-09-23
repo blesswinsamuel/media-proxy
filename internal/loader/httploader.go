@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/blesswinsamuel/media-proxy/internal/cache"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog/log"
@@ -73,7 +74,7 @@ func (l *HTTPLoader) GetMedia(ctx context.Context, mediaPath string) ([]byte, er
 		}
 		return nil, fmt.Errorf("failed to fetch image %q: %s. Body: %q", mediaPath, resp.Status, body)
 	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize))
+	bodyBytes, err := cache.ReadAllPooled(io.LimitReader(resp.Body, maxResponseBodySize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}

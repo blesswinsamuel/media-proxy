@@ -61,10 +61,20 @@ func (to *TransformOptions) String() string {
 }
 
 type MediaProcessor struct {
+	AvifEffort  int
+	AvifQuality int
 }
 
-func NewMediaProcessor() *MediaProcessor {
-	return &MediaProcessor{}
+type MediaProcessorConfig struct {
+	AvifEffort  int
+	AvifQuality int
+}
+
+func NewMediaProcessor(config MediaProcessorConfig) *MediaProcessor {
+	return &MediaProcessor{
+		AvifEffort:  config.AvifEffort,
+		AvifQuality: config.AvifQuality,
+	}
 }
 
 func getContentType(imageBytes []byte) string {
@@ -185,6 +195,15 @@ func (mp *MediaProcessor) ProcessTransformRequest(imageBytes []byte, params *Tra
 		return outputBytes, "image/png", err
 	case "avif":
 		ep := vips.NewAvifExportParams()
+		// Lower effort = much faster encoding with a small size penalty.
+		// Effort 0 (fastest) can produce visibly worse output; 0-2 is a good
+		// CPU/size tradeoff for serving on small containers.
+		if mp.AvifEffort >= 0 && mp.AvifEffort <= 9 {
+			ep.Effort = mp.AvifEffort
+		}
+		if mp.AvifQuality > 0 {
+			ep.Quality = mp.AvifQuality
+		}
 		outputBytes, _, err := image.ExportAvif(ep)
 		return outputBytes, "image/avif", err
 	case "webp":

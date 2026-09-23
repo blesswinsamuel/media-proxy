@@ -74,7 +74,7 @@ func setup(m *testing.M) int {
 	}
 	testServerURL = fmt.Sprintf("http://localhost:%d", mainPort)
 
-	mp := mediaprocessor.NewMediaProcessor()
+	mp := mediaprocessor.NewMediaProcessor(mediaprocessor.MediaProcessorConfig{})
 	l := loader.NewHTTPLoader(upstream.URL + "/")
 	noopCache := cache.NewNoopCache()
 	srv := server.NewServer(server.ServerConfig{

@@ -1,5 +1,7 @@
 package cache
 
+import "io"
+
 type NoopCache struct {
 }
 
@@ -20,4 +22,9 @@ func (c *NoopCache) Put(key string, data []byte) error {
 // Exists checks if a file exists in the filesystem cache
 func (c *NoopCache) Exists(key string) (bool, error) {
 	return false, nil
+}
+
+// GetStream always returns nil (cache miss)
+func (c *NoopCache) GetStream(key string) (io.ReadSeekCloser, error) {
+	return nil, nil
 }

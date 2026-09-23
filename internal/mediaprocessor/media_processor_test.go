@@ -101,7 +101,7 @@ func BenchmarkProcessMetadataRequest(b *testing.B) {
 		ThumbHash: true,
 	}
 
-	mp := NewMediaProcessor()
+	mp := NewMediaProcessor(MediaProcessorConfig{})
 	// Run the benchmark
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

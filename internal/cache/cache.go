@@ -3,6 +3,7 @@ package cache
 import (
 	"crypto/sha256"
 	"fmt"
+	"io"
 
 	"github.com/rs/zerolog/log"
 )
@@ -11,6 +12,9 @@ type Cache interface {
 	Get(key string) ([]byte, error)
 	Put(key string, data []byte) error
 	Exists(key string) (bool, error)
+	// GetStream returns a ReadSeekCloser for the cached entry, or nil if not
+	// found. Callers must Close the reader when done.
+	GetStream(key string) (io.ReadSeekCloser, error)
 }
 
 func GetCachedOrFetch(cache Cache, key string, fetch func() ([]byte, error)) ([]byte, error) {

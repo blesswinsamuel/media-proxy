@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -247,6 +248,30 @@ func getContentTypeAndData(concatenatedBytes []byte) (string, []byte) {
 	contentType := string(concatenatedBytes[4 : 4+size])
 	data := concatenatedBytes[4+size:]
 	return contentType, data
+}
+
+// serveCachedResult streams a cached result file (4-byte content-type length
+// header + content-type + data) directly from disk. Returns false if the
+// cached entry could not be read, so the caller can fall back to the
+// buffered path.
+func serveCachedResult(w http.ResponseWriter, r *http.Request, reader io.ReadSeekCloser) bool {
+	defer reader.Close()
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(reader, header); err != nil {
+		return false
+	}
+	size := binary.LittleEndian.Uint32(header)
+	contentTypeBytes := make([]byte, size)
+	if _, err := io.ReadFull(reader, contentTypeBytes); err != nil {
+		return false
+	}
+	if _, err := reader.Seek(int64(4+size), io.SeekStart); err != nil {
+		return false
+	}
+	w.Header().Set("Content-Type", string(contentTypeBytes))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	http.ServeContent(w, r, "", time.Time{}, reader)
+	return true
 }
 
 func (s *server) validateSignature(signature string, imagePath string) bool {

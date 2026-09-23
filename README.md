@@ -47,6 +47,10 @@ All options can be set via environment variable or CLI flag.
 | `--enable-unsafe` | `ENABLE_UNSAFE` | `false` | Disable signature validation (development only) |
 | `--secret` | `SECRET` | — | HMAC secret used to validate URL signatures. Required unless `ENABLE_UNSAFE=true` |
 | `--concurrency` | `CONCURRENCY` | `8` | Maximum number of concurrent transform requests |
+| `--vips-concurrency` | `VIPS_CONCURRENCY` | `1` | libvips threads per image operation. Set close to the container CPU quota to avoid thread oversubscription |
+| `--go-mem-limit` | `GOMEMLIMIT` | — | Go soft memory limit (e.g. `512MiB`) so the GC returns memory to the OS |
+| `--avif-effort` | `AVIF_EFFORT` | `2` | AVIF encode effort (0=fastest, 9=slowest). Lower values trade file size for much lower CPU |
+| `--avif-quality` | `AVIF_QUALITY` | `80` | AVIF quality (1-100) |
 
 Environment files are loaded in the following order (later files take precedence):
 `.env.{GO_ENV}.local` → `.env.local` → `.env.{GO_ENV}` → `.env`
