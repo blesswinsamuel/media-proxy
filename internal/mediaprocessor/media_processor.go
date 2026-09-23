@@ -11,7 +11,7 @@ import (
 
 	"github.com/bbrks/go-blurhash"
 	"github.com/davidbyttow/govips/v2/vips"
-	"github.com/galdor/go-thumbhash"
+	"go.n16f.net/thumbhash"
 	"github.com/rs/zerolog/log"
 )
 
