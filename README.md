@@ -9,8 +9,10 @@ A fast HTTP proxy server that fetches media files from an upstream HTTP source a
 - **PDF support** — render specific pages at custom DPI
 - **Metadata endpoint** — returns image dimensions, page count, format, and placeholder hashes
 - **Placeholder generation** — [BlurHash](https://github.com/woltapp/blurhash), [ThumbHash](https://evanw.github.io/thumbhash/), and tiny WebP placeholders (PotatoWebp)
-- **HMAC-SHA1 URL signing** — protects endpoints from unauthorized use
-- **Two-level filesystem cache** — separate caches for original fetched files and processed results
+- **HMAC-SHA256 URL signing** — protects endpoints from unauthorized use
+- **Two-level filesystem cache** — separate caches for original fetched files and processed results, with TTL and size-budget eviction
+- **Upstream revalidation** — TTL-gated conditional GETs (ETag/Last-Modified) keep cached originals fresh
+- **Range request support** — raw files and cached results support HTTP Range requests
 - **Prometheus metrics** — request duration, active requests, loader duration, libvips stats
 
 ## Quick Start
@@ -44,6 +46,10 @@ All options can be set via environment variable or CLI flag.
 | `--enable-loader-cache` | `ENABLE_LOADER_CACHE` | `true` | Cache original fetched files to disk |
 | `--enable-result-cache` | `ENABLE_RESULT_CACHE` | `true` | Cache processed results to disk |
 | `--cache-dir` | `CACHE_DIR` | `/tmp/cache` | Root directory for on-disk caches |
+| `--cache-ttl` | `CACHE_TTL` | `720h` | Cache entry TTL (e.g. `24h`). Entries older than the TTL are evicted; reads refresh the entry (`0` = no TTL) |
+| `--cache-max-size` | `CACHE_MAX_SIZE` | `0` | Max total cache size (e.g. `10GiB`). Oldest-read entries are evicted first (`0` = unlimited) |
+| `--cache-sweep-interval` | `CACHE_SWEEP_INTERVAL` | `1m` | How often the background cache sweeper runs |
+| `--revalidation-ttl` | `UPSTREAM_REVALIDATION_TTL` | `1h` | How long cached originals stay fresh before revalidating with the upstream via conditional GET (`0` = never revalidate) |
 | `--enable-unsafe` | `ENABLE_UNSAFE` | `false` | Disable signature validation (development only) |
 | `--secret` | `SECRET` | — | HMAC secret used to validate URL signatures. Required unless `ENABLE_UNSAFE=true` |
 | `--concurrency` | `CONCURRENCY` | `8` | Maximum number of concurrent transform requests |
@@ -112,12 +118,12 @@ Returns a JSON object with image metadata and optional placeholder data.
 
 ## URL Signing
 
-Each request must include a valid HMAC-SHA1 signature in the URL path (unless `ENABLE_UNSAFE=true`).
+Each request must include a valid HMAC-SHA256 signature in the URL path (unless `ENABLE_UNSAFE=true`).
 
 **Algorithm:**
 
 1. Build the signing input: `{requestType}/{path}` — e.g. `media/photos/cat.jpg?resize[width]=400`
-2. Compute `HMAC-SHA1(secret, input)`, base64url-encode the result, and take the first 40 characters
+2. Compute `HMAC-SHA256(secret, input)`, base64url-encode the result
 3. Use that value as the `{signature}` path segment
 
 **JavaScript example:**
@@ -130,10 +136,9 @@ function sign(secret, requestType, path, query = '') {
     ? `${requestType}/${path}?${query}`
     : `${requestType}/${path}`
   return crypto
-    .createHmac('sha1', secret)
+    .createHmac('sha256', secret)
     .update(input)
     .digest('base64')
-    .slice(0, 40)
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
 }
@@ -152,7 +157,14 @@ When caching is enabled, files are stored under `CACHE_DIR`:
 | Processed results | `{CACHE_DIR}/result/` | `ENABLE_RESULT_CACHE` |
 | Metadata results | `{CACHE_DIR}/metadata/` | `ENABLE_RESULT_CACHE` |
 
-Cache keys are derived from the media path and query parameters. Files are stored indefinitely — clear the directory to invalidate the cache.
+Cache keys are derived from the media path and query parameters, and stored in 2-character-prefix shard subdirectories.
+
+**Eviction:** a background sweeper runs every `CACHE_SWEEP_INTERVAL` and:
+- deletes entries older than `CACHE_TTL`
+- evicts oldest-read entries until the cache fits within `CACHE_MAX_SIZE`
+- reads (cache hits) refresh an entry's timestamp, so hot entries survive eviction
+
+**Upstream revalidation:** cached originals are considered fresh for `UPSTREAM_REVALIDATION_TTL`. Once expired, the upstream is revalidated with a conditional GET (`If-None-Match`/`If-Modified-Since`): a `304` refreshes freshness, a `200` replaces the cached original, and an upstream error falls back to serving the stale entry. Origins that don't send validators simply serve from cache until eviction. Note that processed result/metadata caches are only TTL-bounded — they are not invalidated when an upstream original changes.
 
 ## Observability
 

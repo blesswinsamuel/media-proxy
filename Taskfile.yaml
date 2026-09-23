@@ -18,10 +18,9 @@ tasks:
         const crypto = require('crypto')
         const secret = "{{ .SECRET }}"
         const path = "{{ .TYPE }}/{{ .PATH }}"
-        const hash = crypto.createHmac('sha1', secret)
+        const hash = crypto.createHmac('sha256', secret)
           .update(path)
           .digest('base64')
-          .slice(0, 40)
           .replace(/\+/g, '-').replace(/\//g, '_')
         console.log(hash)
       HASH:

@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
 	"github.com/blesswinsamuel/media-proxy/internal/mediaprocessor"
@@ -27,6 +30,12 @@ func (s *server) handleTransformRequest(w http.ResponseWriter, r *http.Request) 
 	logger.Debug().Interface("opts", info.RequestParams).Msg("Incoming Request")
 
 	params := info.RequestParams
+
+	// raw requests bypass transformation: serve the original bytes directly
+	if params.Raw {
+		s.serveRaw(w, r, ctx, info.MediaPath)
+		return
+	}
 
 	if params.OutputFormat == "" {
 		selectedContentType := ""
@@ -93,9 +102,45 @@ func (s *server) handleTransformRequest(w http.ResponseWriter, r *http.Request) 
 	contentType, out := getContentTypeAndData(out)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-	w.Write(out)
+	// ServeContent provides Range request support
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(out))
 	cache.PutBuf(out)
+}
+
+// serveRaw serves the original media bytes without transformation, with
+// Range request support. On loader-cache misses it streams the upstream
+// response straight through to the client while teeing it into the cache.
+func (s *server) serveRaw(w http.ResponseWriter, r *http.Request, ctx context.Context, mediaPath string) {
+	key := cache.Sha256Hash(mediaPath)
+	if reader, err := s.loaderCache.GetStream(key); err == nil && reader != nil {
+		defer reader.Close()
+		// sniff the content type from the first bytes
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(reader, head)
+		contentType := http.DetectContentType(head[:n])
+		if _, err := reader.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "Failed to read cached original", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		http.ServeContent(w, r, "", time.Time{}, reader)
+		return
+	}
+
+	var cacheWriter io.WriteCloser
+	if sc, ok := s.loaderCache.(cache.StreamCache); ok {
+		var werr error
+		cacheWriter, werr = sc.NewWriter(key)
+		if werr != nil {
+			log.Warn().Err(werr).Msg("Failed to create cache writer")
+		}
+	}
+	if err := s.loader.GetMediaStream(ctx, mediaPath, w, cacheWriter); err != nil {
+		// only returned before any headers are written
+		log.Error().Err(err).Msg("Failed to stream media")
+		http.Error(w, "Failed to fetch media", http.StatusBadGateway)
+	}
 }
 
 func parseTransformQuery(query url.Values) (*mediaprocessor.TransformOptions, error) {

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -200,9 +200,9 @@ func TestTransformMedia(t *testing.T) {
 			},
 		},
 		{
-			name:      "resize by width",
-			mediaPath: "test.png",
-			params:    url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"png"}},
+			name:       "resize by width",
+			mediaPath:  "test.png",
+			params:     url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"png"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/png",
 			checkImage: func(t *testing.T, img image.Image, _ string) {
@@ -213,9 +213,9 @@ func TestTransformMedia(t *testing.T) {
 			},
 		},
 		{
-			name:      "resize by height",
-			mediaPath: "test.png",
-			params:    url.Values{"resize.height": []string{"150"}, "outputFormat": []string{"png"}},
+			name:       "resize by height",
+			mediaPath:  "test.png",
+			params:     url.Values{"resize.height": []string{"150"}, "outputFormat": []string{"png"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/png",
 			checkImage: func(t *testing.T, img image.Image, _ string) {
@@ -240,9 +240,9 @@ func TestTransformMedia(t *testing.T) {
 			wantCT:     "image/webp",
 		},
 		{
-			name:      "resize and convert",
-			mediaPath: "test.png",
-			params:    url.Values{"resize.width": []string{"100"}, "outputFormat": []string{"jpeg"}},
+			name:       "resize and convert",
+			mediaPath:  "test.png",
+			params:     url.Values{"resize.width": []string{"100"}, "outputFormat": []string{"jpeg"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/jpeg",
 			checkImage: func(t *testing.T, img image.Image, _ string) {
@@ -259,16 +259,16 @@ func TestTransformMedia(t *testing.T) {
 			wantCT:     "image/webp",
 		},
 		{
-			name:      "jpeg source",
-			mediaPath: "test.jpg",
-			params:    url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"jpeg"}},
+			name:       "jpeg source",
+			mediaPath:  "test.jpg",
+			params:     url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"jpeg"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/jpeg",
 		},
 		{
-			name:      "cache-control header",
-			mediaPath: "test.png",
-			params:    url.Values{"outputFormat": []string{"png"}},
+			name:       "cache-control header",
+			mediaPath:  "test.png",
+			params:     url.Values{"outputFormat": []string{"png"}},
 			wantStatus: http.StatusOK,
 			checkHeader: func(t *testing.T, h http.Header) {
 				if cc := h.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
@@ -278,7 +278,7 @@ func TestTransformMedia(t *testing.T) {
 		},
 		{
 			name:       "invalid signature",
-			mediaPath:  "", // handled inline below via wantStatus
+			mediaPath:  "",                             // handled inline below via wantStatus
 			wantStatus: http.StatusInternalServerError, // sentinel; handled specially
 		},
 		{
@@ -369,13 +369,13 @@ func doRequest(t *testing.T, requestType, mediaPath string, queryParams url.Valu
 	return resp
 }
 
-// signRequest computes HMAC-SHA1 over "<requestType>/<mediaPath>[?<rawQuery>]".
+// signRequest computes HMAC-SHA256 over "<requestType>/<mediaPath>[?<rawQuery>]".
 func signRequest(secret, requestType, mediaPath, rawQuery string) string {
 	path := requestType + "/" + mediaPath
 	if rawQuery != "" {
 		path = path + "?" + rawQuery
 	}
-	h := hmac.New(sha1.New, []byte(secret))
+	h := hmac.New(sha256.New, []byte(secret))
 	h.Write([]byte(path))
 	return base64.URLEncoding.EncodeToString(h.Sum(nil))
 }

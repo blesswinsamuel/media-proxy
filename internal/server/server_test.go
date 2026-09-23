@@ -3,7 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"net/url"
@@ -70,7 +70,7 @@ func TestGetContentTypeAndData(t *testing.T) {
 }
 
 func computeSignature(secret, path string) string {
-	h := hmac.New(sha1.New, []byte(secret))
+	h := hmac.New(sha256.New, []byte(secret))
 	h.Write([]byte(path))
 	return base64.URLEncoding.EncodeToString(h.Sum(nil))
 }

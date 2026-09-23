@@ -15,6 +15,20 @@ type Cache interface {
 	// GetStream returns a ReadSeekCloser for the cached entry, or nil if not
 	// found. Callers must Close the reader when done.
 	GetStream(key string) (io.ReadSeekCloser, error)
+	// PutStream atomically writes streamed data into the cache. The write
+	// function must write the full entry to the given writer.
+	PutStream(key string, write func(w io.Writer) error) error
+	// Delete removes the entry (and any sidecar metadata) from the cache.
+	Delete(key string) error
+}
+
+// MetaCache is an optional interface for caches that support sidecar metadata
+// files associated with a data entry.
+type MetaCache interface {
+	// GetMeta returns the raw metadata bytes for a key, or nil if not present.
+	GetMeta(key string) ([]byte, error)
+	// SetMeta writes metadata bytes for a key.
+	SetMeta(key string, meta []byte) error
 }
 
 func GetCachedOrFetch(cache Cache, key string, fetch func() ([]byte, error)) ([]byte, error) {

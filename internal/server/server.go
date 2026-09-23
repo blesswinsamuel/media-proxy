@@ -3,9 +3,10 @@ package server
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -48,12 +49,13 @@ var (
 )
 
 type ServerConfig struct {
-	Host         string
-	Port         string
-	MetricsPort  string
-	Secret       string
-	EnableUnsafe bool
-	Concurrency  int
+	Host            string
+	Port            string
+	MetricsPort     string
+	Secret          string
+	EnableUnsafe    bool
+	Concurrency     int
+	RevalidationTTL time.Duration
 }
 
 type server struct {
@@ -224,15 +226,86 @@ func getRequestInfo[T any](s *server, r *http.Request, requestType string, parse
 	}, nil
 }
 
+// getOriginalImage returns the original bytes for the given media path.
+// On loader-cache hits, the entry is served as-is while it is fresh; once its
+// freshness TTL expires, the upstream is revalidated with a conditional GET
+// (ETag/Last-Modified). A 304 refreshes freshness, a 200 replaces the entry,
+// and an upstream error falls back to serving the stale entry.
 func (s *server) getOriginalImage(ctx context.Context, mediaPath string) ([]byte, error) {
-	// Perform the request to the target server
-	imageBytes, err := cache.GetCachedOrFetch(s.loaderCache, mediaPath, func() ([]byte, error) {
-		return s.loader.GetMedia(ctx, mediaPath)
-	})
+	key := cache.Sha256Hash(mediaPath)
+	mc, hasMeta := s.loaderCache.(cache.MetaCache)
+	revalidationEnabled := s.config.RevalidationTTL > 0
+
+	if hasMeta {
+		cached, err := s.loaderCache.Get(key)
+		if err != nil {
+			return nil, NewHTTPError(http.StatusInternalServerError, "Failed to fetch from cache", err)
+		}
+		if cached != nil {
+			meta, err := cache.GetOriginalMeta(mc, key)
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to read original meta")
+				meta = cache.OriginalMeta{}
+			}
+			hasValidators := meta.ETag != "" || meta.LastModified != ""
+			fresh := meta.FreshUntil > time.Now().Unix()
+			if fresh || !hasValidators || !revalidationEnabled {
+				return cached, nil
+			}
+
+			data, newMeta, err := s.loader.GetMediaValidated(ctx, mediaPath, meta.ETag, meta.LastModified)
+			if errors.Is(err, loader.ErrNotModified) {
+				meta.FreshUntil = time.Now().Add(s.config.RevalidationTTL).Unix()
+				if err := cache.SetOriginalMeta(mc, key, meta); err != nil {
+					log.Warn().Err(err).Msg("Failed to update original meta after revalidation")
+				}
+				log.Debug().Str("mediaPath", mediaPath).Msg("Upstream revalidation: not modified")
+				return cached, nil
+			}
+			if err != nil {
+				// upstream unavailable: serve the stale entry
+				log.Warn().Err(err).Msg("Failed to revalidate with upstream, serving stale entry")
+				return cached, nil
+			}
+			if err := s.loaderCache.Put(key, data); err != nil {
+				return nil, NewHTTPError(http.StatusInternalServerError, "Failed to store in cache", err)
+			}
+			if newMeta != nil {
+				if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
+					ETag:         newMeta.ETag,
+					LastModified: newMeta.LastModified,
+					FreshUntil:   time.Now().Add(s.config.RevalidationTTL).Unix(),
+				}); err != nil {
+					log.Warn().Err(err).Msg("Failed to store original meta")
+				}
+			} else {
+				// upstream stopped sending validators; drop revalidation state
+				if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{}); err != nil {
+					log.Warn().Err(err).Msg("Failed to clear original meta")
+				}
+			}
+			return data, nil
+		}
+	}
+
+	// cache miss (or no meta support)
+	data, meta, err := s.loader.GetMedia(ctx, mediaPath)
 	if err != nil {
 		return nil, NewHTTPError(http.StatusInternalServerError, "Failed to fetch image", err)
 	}
-	return imageBytes, nil
+	if err := s.loaderCache.Put(key, data); err != nil {
+		return nil, NewHTTPError(http.StatusInternalServerError, "Failed to store in cache", err)
+	}
+	if hasMeta && revalidationEnabled && meta != nil {
+		if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
+			ETag:         meta.ETag,
+			LastModified: meta.LastModified,
+			FreshUntil:   time.Now().Add(s.config.RevalidationTTL).Unix(),
+		}); err != nil {
+			log.Warn().Err(err).Msg("Failed to store original meta")
+		}
+	}
+	return data, nil
 }
 
 func concatenateContentTypeAndData(contentType string, data []byte) []byte {
@@ -275,7 +348,7 @@ func serveCachedResult(w http.ResponseWriter, r *http.Request, reader io.ReadSee
 }
 
 func (s *server) validateSignature(signature string, imagePath string) bool {
-	hash := hmac.New(sha1.New, []byte(s.config.Secret))
+	hash := hmac.New(sha256.New, []byte(s.config.Secret))
 	hash.Write([]byte(imagePath))
 	expectedHash := base64.URLEncoding.EncodeToString(hash.Sum(nil))
 	return hmac.Equal([]byte(expectedHash), []byte(signature))

@@ -87,15 +87,26 @@ func main() {
 
 	prometheus.MustRegister(mediaprocessor.NewVipsPrometheusCollector())
 
+	maxCacheSize, err := config.MaxCacheSizeBytes()
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to parse cache-max-size, ignoring")
+		maxCacheSize = 0
+	}
+	cacheOptions := cache.FsCacheOptions{
+		TTL:           config.CacheTTL,
+		MaxSize:       maxCacheSize,
+		SweepInterval: config.CacheSweepInterval,
+	}
+
 	var loaderCache, metadataCache, resultCache cache.Cache
 	if config.EnableLoaderCache.Value {
-		loaderCache = cache.NewFsCache(filepath.Join(config.CacheDir, "original"))
+		loaderCache = cache.NewFsCache(filepath.Join(config.CacheDir, "original"), cacheOptions)
 	} else {
 		loaderCache = cache.NewNoopCache()
 	}
 	if config.EnableResultCache.Value {
-		metadataCache = cache.NewFsCache(filepath.Join(config.CacheDir, "metadata"))
-		resultCache = cache.NewFsCache(filepath.Join(config.CacheDir, "result"))
+		metadataCache = cache.NewFsCache(filepath.Join(config.CacheDir, "metadata"), cacheOptions)
+		resultCache = cache.NewFsCache(filepath.Join(config.CacheDir, "result"), cacheOptions)
 	} else {
 		metadataCache = cache.NewNoopCache()
 		resultCache = cache.NewNoopCache()
@@ -108,12 +119,13 @@ func main() {
 	loader := loader.NewHTTPLoader(config.BaseURL)
 
 	server := server.NewServer(server.ServerConfig{
-		Host:         config.Host,
-		Port:         config.Port,
-		MetricsPort:  config.MetricsPort,
-		Secret:       config.Secret,
-		EnableUnsafe: bool(config.EnableUnsafe.Value),
-		Concurrency:  config.Concurrency,
+		Host:            config.Host,
+		Port:            config.Port,
+		MetricsPort:     config.MetricsPort,
+		Secret:          config.Secret,
+		EnableUnsafe:    bool(config.EnableUnsafe.Value),
+		Concurrency:     config.Concurrency,
+		RevalidationTTL: config.RevalidationTTL,
 	}, mediaProcessor, loader, loaderCache, metadataCache, resultCache)
 
 	// Start the server

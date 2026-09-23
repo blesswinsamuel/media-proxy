@@ -28,3 +28,13 @@ func (c *NoopCache) Exists(key string) (bool, error) {
 func (c *NoopCache) GetStream(key string) (io.ReadSeekCloser, error) {
 	return nil, nil
 }
+
+// PutStream is a no-op
+func (c *NoopCache) PutStream(key string, write func(w io.Writer) error) error {
+	return nil
+}
+
+// Delete is a no-op
+func (c *NoopCache) Delete(key string) error {
+	return nil
+}

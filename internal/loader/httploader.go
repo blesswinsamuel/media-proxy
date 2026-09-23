@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -44,40 +45,151 @@ func NewHTTPLoader(baseURL string) *HTTPLoader {
 	}
 }
 
-func (l *HTTPLoader) GetMedia(ctx context.Context, mediaPath string) ([]byte, error) {
+func (l *HTTPLoader) upstreamURL(mediaPath string) (*url.URL, error) {
 	upstreamURL, err := url.Parse(fmt.Sprintf("%s%s", l.baseURL, mediaPath))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse upstream URL: %w", err)
 	}
+	return upstreamURL, nil
+}
 
-	startTime := time.Now()
-	statusCode := 0
-	defer func() {
-		loaderDuration.WithLabelValues(fmt.Sprintf("%d", statusCode)).Observe(time.Since(startTime).Seconds())
-	}()
-	log.Debug().Msgf("Fetching image from %s", upstreamURL.String())
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL.String(), nil)
+func (l *HTTPLoader) do(ctx context.Context, method string, mediaPath string, validators MediaMeta) (*http.Response, error) {
+	upstreamURL, err := l.upstreamURL(mediaPath)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, upstreamURL.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	if validators.ETag != "" {
+		req.Header.Set("If-None-Match", validators.ETag)
+	}
+	if validators.LastModified != "" {
+		req.Header.Set("If-Modified-Since", validators.LastModified)
 	}
 	resp, err := l.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch image %q: %w", mediaPath, err)
 	}
+	return resp, nil
+}
+
+// metaFromResponse extracts validators from an upstream response.
+func metaFromResponse(resp *http.Response) *MediaMeta {
+	meta := &MediaMeta{
+		ETag:         resp.Header.Get("ETag"),
+		LastModified: resp.Header.Get("Last-Modified"),
+	}
+	if meta.ETag == "" && meta.LastModified == "" {
+		return nil
+	}
+	return meta
+}
+
+func (l *HTTPLoader) GetMedia(ctx context.Context, mediaPath string) ([]byte, *MediaMeta, error) {
+	return l.getMediaWithValidators(ctx, mediaPath, MediaMeta{})
+}
+
+func (l *HTTPLoader) GetMediaValidated(ctx context.Context, mediaPath string, etag, lastModified string) ([]byte, *MediaMeta, error) {
+	return l.getMediaWithValidators(ctx, mediaPath, MediaMeta{ETag: etag, LastModified: lastModified})
+}
+
+func (l *HTTPLoader) getMediaWithValidators(ctx context.Context, mediaPath string, validators MediaMeta) ([]byte, *MediaMeta, error) {
+	startTime := time.Now()
+	statusCode := 0
+	defer func() {
+		loaderDuration.WithLabelValues(fmt.Sprintf("%d", statusCode)).Observe(time.Since(startTime).Seconds())
+	}()
+	log.Debug().Msgf("Fetching image from %s", fmt.Sprintf("%s%s", l.baseURL, mediaPath))
+
+	resp, err := l.do(ctx, http.MethodGet, mediaPath, validators)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer resp.Body.Close()
 	statusCode = resp.StatusCode
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, nil, ErrNotModified
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			body = []byte(fmt.Sprintf("failed to read response body: %s", resp.Status))
 		}
-		return nil, fmt.Errorf("failed to fetch image %q: %s. Body: %q", mediaPath, resp.Status, body)
+		return nil, nil, fmt.Errorf("failed to fetch image %q: %s. Body: %q", mediaPath, resp.Status, body)
 	}
 	bodyBytes, err := cache.ReadAllPooled(io.LimitReader(resp.Body, maxResponseBodySize))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 	loaderResponseSize.Observe(float64(len(bodyBytes)))
-	return bodyBytes, nil
+	return bodyBytes, metaFromResponse(resp), nil
+}
+
+// GetMediaStream streams the upstream response body directly to the response
+// writer, sniffing the content type if the upstream does not provide one. The
+// body is limited to maxResponseBodySize. cacheWriter, when non-nil, is
+// written to in lockstep with the client response and closed (committing the
+// cached entry) after the body has been fully consumed.
+func (l *HTTPLoader) GetMediaStream(ctx context.Context, mediaPath string, w http.ResponseWriter, cacheWriter io.WriteCloser) error {
+	discardCacheWriter := func() {
+		if cacheWriter != nil {
+			if d, ok := cacheWriter.(interface{ Discard() }); ok {
+				d.Discard()
+			} else {
+				cacheWriter.Close()
+			}
+		}
+	}
+	resp, err := l.do(ctx, http.MethodGet, mediaPath, MediaMeta{})
+	if err != nil {
+		discardCacheWriter()
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		discardCacheWriter()
+		return fmt.Errorf("failed to fetch image %q: %s", mediaPath, resp.Status)
+	}
+
+	contentType := resp.Header.Get("Content-Type")
+	reader := io.Reader(io.LimitReader(resp.Body, maxResponseBodySize))
+	if contentType == "" || contentType == "application/octet-stream" {
+		// sniff the content type from the first bytes
+		head := make([]byte, 512)
+		n, _ := io.ReadFull(reader, head)
+		head = head[:n]
+		contentType = http.DetectContentType(head)
+		reader = io.MultiReader(bytes.NewReader(head), reader)
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if resp.ContentLength >= 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", resp.ContentLength))
+	}
+	w.WriteHeader(http.StatusOK)
+
+	var copyErr error
+	if cacheWriter != nil {
+		_, copyErr = io.Copy(io.MultiWriter(w, cacheWriter), reader)
+		if copyErr != nil {
+			// discard the partial cache entry
+			if d, ok := cacheWriter.(interface{ Discard() }); ok {
+				d.Discard()
+			} else {
+				cacheWriter.Close()
+			}
+		} else if err := cacheWriter.Close(); err != nil {
+			log.Warn().Err(err).Msg("failed to commit streamed media to cache")
+		}
+	} else {
+		_, copyErr = io.Copy(w, reader)
+	}
+	if copyErr != nil {
+		// headers are already written; nothing to recover, just log
+		log.Warn().Err(copyErr).Msg("failed to stream media response")
+		return nil
+	}
+	return nil
 }
