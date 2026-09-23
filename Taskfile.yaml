@@ -4,7 +4,7 @@ tasks:
   start:
     cmds:
       # CGO_CFLAGS_ALLOW="-Xpreprocessor"
-      # tip: do `brew reinstall vips` if you run across any error while compiling
+      # tip: install vips via nix (`nix profile install nixpkgs#vips nixpkgs#pkg-config`) if you run across any error while compiling
       - SECRET=mylocalsecret go run .
 
   open-file:

@@ -188,8 +188,9 @@ WEBSITE_URL=https://example.com ASSETS_URL=https://media.example.com go run ./ca
 **Prerequisites:** [libvips](https://www.libvips.org/) must be installed.
 
 ```bash
-# macOS
-brew install vips
+# macOS (Nix)
+nix profile install nixpkgs#vips nixpkgs#pkg-config
+export PKG_CONFIG_PATH="$(nix eval --raw nixpkgs#vips.outPath)/lib/pkgconfig"
 
 # Debian/Ubuntu
 apt-get install libvips-dev
