@@ -6,7 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -73,6 +77,49 @@ func computeSignature(secret, path string) string {
 	h := hmac.New(sha256.New, []byte(secret))
 	h.Write([]byte(path))
 	return base64.URLEncoding.EncodeToString(h.Sum(nil))
+}
+
+func TestServeCachedResult(t *testing.T) {
+	payload := []byte("RIFF\x00\x00\x00\x00WEBPVP8X thumbnail")
+	path := filepath.Join(t.TempDir(), "result")
+	if err := os.WriteFile(path, buildEncodedBytes("image/webp", payload), 0o600); err != nil {
+		t.Fatalf("seed cached result: %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		rangeHeader string
+		wantCode    int
+		wantBody    []byte
+	}{
+		{"serves the data without the cache header", "", http.StatusOK, payload},
+		{"ranges over the data, not the cache header", "bytes=0-3", http.StatusPartialContent, payload[:4]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, err := os.Open(path)
+			if err != nil {
+				t.Fatalf("open cached result: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/img", nil)
+			if tt.rangeHeader != "" {
+				req.Header.Set("Range", tt.rangeHeader)
+			}
+			rec := httptest.NewRecorder()
+			if !serveCachedResult(rec, req, file) {
+				t.Fatal("serveCachedResult reported the entry unreadable")
+			}
+			if rec.Code != tt.wantCode {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantCode)
+			}
+			if got := rec.Header().Get("Content-Type"); got != "image/webp" {
+				t.Errorf("Content-Type = %q, want image/webp", got)
+			}
+			if got := rec.Body.Bytes(); !bytes.Equal(got, tt.wantBody) {
+				t.Errorf("body = %q, want %q (cache header leaked into the response?)", got, tt.wantBody)
+			}
+		})
+	}
 }
 
 func TestValidateSignature(t *testing.T) {

@@ -327,23 +327,32 @@ func getContentTypeAndData(concatenatedBytes []byte) (string, []byte) {
 // header + content-type + data) directly from disk. Returns false if the
 // cached entry could not be read, so the caller can fall back to the
 // buffered path.
-func serveCachedResult(w http.ResponseWriter, r *http.Request, reader io.ReadSeekCloser) bool {
+//
+// Only the data after the header is served: http.ServeContent rewinds a
+// ReadSeeker to offset 0 (to size it) before reading, so passing the file
+// itself would resend the header as the first body bytes.
+func serveCachedResult(w http.ResponseWriter, r *http.Request, reader cache.ReadSeekCloserAt) bool {
 	defer reader.Close()
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return false
 	}
-	size := binary.LittleEndian.Uint32(header)
+	size := int64(binary.LittleEndian.Uint32(header))
 	contentTypeBytes := make([]byte, size)
 	if _, err := io.ReadFull(reader, contentTypeBytes); err != nil {
 		return false
 	}
-	if _, err := reader.Seek(int64(4+size), io.SeekStart); err != nil {
+	end, err := reader.Seek(0, io.SeekEnd)
+	if err != nil {
+		return false
+	}
+	offset := 4 + size
+	if end <= offset {
 		return false
 	}
 	w.Header().Set("Content-Type", string(contentTypeBytes))
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, "", time.Time{}, reader)
+	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(reader, offset, end-offset))
 	return true
 }
 

@@ -25,7 +25,7 @@ func (c *NoopCache) Exists(key string) (bool, error) {
 }
 
 // GetStream always returns nil (cache miss)
-func (c *NoopCache) GetStream(key string) (io.ReadSeekCloser, error) {
+func (c *NoopCache) GetStream(key string) (ReadSeekCloserAt, error) {
 	return nil, nil
 }
 

@@ -103,7 +103,7 @@ func (c *FsCache) Get(key string) ([]byte, error) {
 
 // GetStream returns an open file handle for the cached entry, or nil if the
 // entry does not exist. Reading is streamed; no full-buffer allocation.
-func (c *FsCache) GetStream(key string) (io.ReadSeekCloser, error) {
+func (c *FsCache) GetStream(key string) (ReadSeekCloserAt, error) {
 	file, err := c.open(key)
 	if err != nil {
 		return nil, err

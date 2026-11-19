@@ -8,13 +8,22 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// ReadSeekCloserAt is a cached entry opened for reading. ReaderAt is part of
+// the contract so callers can hand a section of the entry — past an in-file
+// header, say — to http.ServeContent, which rewinds its reader to offset 0
+// and would otherwise replay the header as part of the body.
+type ReadSeekCloserAt interface {
+	io.ReadSeekCloser
+	io.ReaderAt
+}
+
 type Cache interface {
 	Get(key string) ([]byte, error)
 	Put(key string, data []byte) error
 	Exists(key string) (bool, error)
-	// GetStream returns a ReadSeekCloser for the cached entry, or nil if not
+	// GetStream returns a ReadSeekCloserAt for the cached entry, or nil if not
 	// found. Callers must Close the reader when done.
-	GetStream(key string) (io.ReadSeekCloser, error)
+	GetStream(key string) (ReadSeekCloserAt, error)
 	// PutStream atomically writes streamed data into the cache. The write
 	// function must write the full entry to the given writer.
 	PutStream(key string, write func(w io.Writer) error) error
