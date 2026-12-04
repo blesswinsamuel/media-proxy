@@ -40,6 +40,15 @@ type MetaCache interface {
 	SetMeta(key string, meta []byte) error
 }
 
+// FilePathCache is an optional interface for disk-backed caches that expose
+// direct filesystem paths so callers (e.g. libvips) can read without
+// buffering entries into Go heap memory.
+type FilePathCache interface {
+	// GetPath returns the filesystem path for an existing entry, or "" if
+	// not found, refreshing its LRU mtime when stale.
+	GetPath(key string) (string, error)
+}
+
 func GetCachedOrFetch(cache Cache, key string, fetch func() ([]byte, error)) ([]byte, error) {
 	keyHashed := Sha256Hash(key)
 	if cachedImage, err := cache.Get(keyHashed); err != nil {

@@ -42,8 +42,8 @@ func setup(m *testing.M) int {
 	vips.Startup(&vips.Config{
 		ConcurrencyLevel: 2,
 		MaxCacheFiles:    0,
-		MaxCacheMem:      50 * 1024 * 1024,
-		MaxCacheSize:     100,
+		MaxCacheMem:      0,
+		MaxCacheSize:     0,
 	})
 	defer vips.Shutdown()
 
@@ -257,6 +257,14 @@ func TestTransformMedia(t *testing.T) {
 			headers:    http.Header{"Accept": []string{"image/webp,image/*,*/*"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/webp",
+			checkHeader: func(t *testing.T, h http.Header) {
+				if v := h.Get("Vary"); v != "Accept" {
+					t.Errorf("expected Vary: Accept, got %q", v)
+				}
+				if etag := h.Get("ETag"); etag == "" {
+					t.Error("expected non-empty ETag header")
+				}
+			},
 		},
 		{
 			name:       "jpeg source",

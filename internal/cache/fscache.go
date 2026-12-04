@@ -26,6 +26,9 @@ type FsCacheOptions struct {
 	MaxSize int64
 	// SweepInterval is how often the background sweeper runs. 0 = default 1m.
 	SweepInterval time.Duration
+	// TouchInterval is the minimum age of an entry's mtime before a read
+	// refreshes it via os.Chtimes. 0 = default 30m (clamped to TTL/4 when TTL > 0).
+	TouchInterval time.Duration
 }
 
 type FsCache struct {
@@ -41,6 +44,12 @@ type FsCache struct {
 func NewFsCache(cachePath string, options FsCacheOptions) Cache {
 	if options.SweepInterval <= 0 {
 		options.SweepInterval = time.Minute
+	}
+	if options.TouchInterval <= 0 {
+		options.TouchInterval = 30 * time.Minute
+	}
+	if options.TTL > 0 && options.TTL/4 < options.TouchInterval {
+		options.TouchInterval = options.TTL / 4
 	}
 	cache := &FsCache{cachePath: cachePath, options: options, stopCh: make(chan struct{})}
 	registerGauge(cachePath, "media_proxy_cache_fs_size_bytes", func() float64 { return float64(cache.size.Load()) })
@@ -97,7 +106,9 @@ func (c *FsCache) Get(key string) ([]byte, error) {
 		return nil, nil
 	}
 	defer file.Close()
-	c.touch(key)
+	if info, err := file.Stat(); err == nil {
+		c.touchIfStale(c.path(key), info.ModTime())
+	}
 	return ReadAllPooled(file)
 }
 
@@ -111,14 +122,34 @@ func (c *FsCache) GetStream(key string) (ReadSeekCloserAt, error) {
 	if file == nil {
 		return nil, nil
 	}
-	c.touch(key)
+	if info, err := file.Stat(); err == nil {
+		c.touchIfStale(c.path(key), info.ModTime())
+	}
 	return file, nil
 }
 
-// touch bumps the entry's mtime so hot entries survive TTL/LRU eviction.
-func (c *FsCache) touch(key string) {
-	now := time.Now()
-	_ = os.Chtimes(c.path(key), now, now)
+// GetPath returns the filesystem path for an existing entry, or "" if not
+// found, refreshing its mtime when stale.
+func (c *FsCache) GetPath(key string) (string, error) {
+	p := c.path(key)
+	info, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	c.touchIfStale(p, info.ModTime())
+	return p, nil
+}
+
+// touchIfStale bumps the entry's mtime only once it has aged past TouchInterval,
+// avoiding synchronous write IOPS on hot cache hits.
+func (c *FsCache) touchIfStale(filePath string, modTime time.Time) {
+	if time.Since(modTime) >= c.options.TouchInterval {
+		now := time.Now()
+		_ = os.Chtimes(filePath, now, now)
+	}
 }
 
 // Put puts a file into the filesystem cache
@@ -151,10 +182,11 @@ type StreamCache interface {
 }
 
 type cacheFileWriter struct {
-	c       *FsCache
-	key     string
-	file    *os.File
-	tmpPath string
+	c             *FsCache
+	destPath      string
+	file          *os.File
+	tmpPath       string
+	trackCounters bool
 }
 
 func (w *cacheFileWriter) Write(p []byte) (int, error) {
@@ -166,13 +198,15 @@ func (w *cacheFileWriter) Close() error {
 		w.abort()
 		return err
 	}
-	if err := os.Rename(w.tmpPath, w.c.path(w.key)); err != nil {
+	if err := os.Rename(w.tmpPath, w.destPath); err != nil {
 		w.abort()
 		return err
 	}
-	if info, err := os.Stat(w.c.path(w.key)); err == nil {
-		w.c.size.Add(info.Size())
-		w.c.count.Add(1)
+	if w.trackCounters {
+		if info, err := os.Stat(w.destPath); err == nil {
+			w.c.size.Add(info.Size())
+			w.c.count.Add(1)
+		}
 	}
 	return nil
 }
@@ -187,18 +221,27 @@ func (w *cacheFileWriter) Discard() {
 	w.abort()
 }
 
-// NewWriter returns a writer for a new cache entry. The entry becomes
-// visible atomically when Close is called successfully.
-func (c *FsCache) NewWriter(key string) (io.WriteCloser, error) {
-	filePath := c.path(key)
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+func (c *FsCache) newAtomicWriter(key, destPath string, trackCounters bool) (*cacheFileWriter, error) {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 		return nil, err
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), ".tmp-"+key+"-*")
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".tmp-"+key+"-*")
 	if err != nil {
 		return nil, err
 	}
-	return &cacheFileWriter{c: c, key: key, file: tmpFile, tmpPath: tmpFile.Name()}, nil
+	return &cacheFileWriter{
+		c:             c,
+		destPath:      destPath,
+		file:          tmpFile,
+		tmpPath:       tmpFile.Name(),
+		trackCounters: trackCounters,
+	}, nil
+}
+
+// NewWriter returns a writer for a new cache entry. The entry becomes
+// visible atomically when Close is called successfully.
+func (c *FsCache) NewWriter(key string) (io.WriteCloser, error) {
+	return c.newAtomicWriter(key, c.path(key), true)
 }
 
 // Exists checks if a file exists in the filesystem cache
@@ -245,12 +288,17 @@ func (c *FsCache) GetMeta(key string) ([]byte, error) {
 	return ReadAllPooled(file)
 }
 
-// SetMeta writes metadata bytes for a key.
+// SetMeta writes metadata bytes for a key without inflating data size/count counters.
 func (c *FsCache) SetMeta(key string, meta []byte) error {
-	return c.PutStream(key+metaSuffix, func(w io.Writer) error {
-		_, err := w.Write(meta)
+	fw, err := c.newAtomicWriter(key+metaSuffix, c.path(key)+metaSuffix, false)
+	if err != nil {
 		return err
-	})
+	}
+	if _, err := fw.Write(meta); err != nil {
+		fw.abort()
+		return err
+	}
+	return fw.Close()
 }
 
 func (c *FsCache) sweepLoop() {
@@ -326,7 +374,9 @@ func (c *FsCache) sweep() {
 			count--
 			return nil
 		}
-		entries = append(entries, sweepEntry{path: path, mtime: info.ModTime(), size: info.Size()})
+		if c.options.MaxSize > 0 {
+			entries = append(entries, sweepEntry{path: path, mtime: info.ModTime(), size: info.Size()})
+		}
 		return nil
 	})
 	if err != nil && !os.IsNotExist(err) {

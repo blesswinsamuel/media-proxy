@@ -49,14 +49,20 @@ All options can be set via environment variable or CLI flag.
 | `--cache-ttl` | `CACHE_TTL` | `720h` | Cache entry TTL (e.g. `24h`). Entries older than the TTL are evicted; reads refresh the entry (`0` = no TTL) |
 | `--cache-max-size` | `CACHE_MAX_SIZE` | `0` | Max total cache size (e.g. `10GiB`). Oldest-read entries are evicted first (`0` = unlimited) |
 | `--cache-sweep-interval` | `CACHE_SWEEP_INTERVAL` | `1m` | How often the background cache sweeper runs |
+| `--cache-touch-interval` | `CACHE_TOUCH_INTERVAL` | `30m` | Minimum entry age before cache hits refresh mtime |
 | `--revalidation-ttl` | `UPSTREAM_REVALIDATION_TTL` | `1h` | How long cached originals stay fresh before revalidating with the upstream via conditional GET (`0` = never revalidate) |
+| `--stale-while-revalidate` | `STALE_WHILE_REVALIDATE` | `true` | Serve stale cached originals immediately while revalidating in the background |
+| `--async-avif` | `ASYNC_AVIF` | `true` | Serve fast WebP on cold negotiated AVIF misses and warm AVIF in the background |
 | `--enable-unsafe` | `ENABLE_UNSAFE` | `false` | Disable signature validation (development only) |
 | `--secret` | `SECRET` | — | HMAC secret used to validate URL signatures. Required unless `ENABLE_UNSAFE=true` |
-| `--concurrency` | `CONCURRENCY` | `8` | Maximum number of concurrent transform requests |
+| `--concurrency` | `CONCURRENCY` | `8` | Weighted concurrency budget for image processing (`2 * concurrency` units; cache hits & raw streams are not throttled) |
 | `--vips-concurrency` | `VIPS_CONCURRENCY` | `1` | libvips threads per image operation. Set close to the container CPU quota to avoid thread oversubscription |
 | `--go-mem-limit` | `GOMEMLIMIT` | — | Go soft memory limit (e.g. `512MiB`) so the GC returns memory to the OS |
 | `--avif-effort` | `AVIF_EFFORT` | `2` | AVIF encode effort (0=fastest, 9=slowest). Lower values trade file size for much lower CPU |
 | `--avif-quality` | `AVIF_QUALITY` | `80` | AVIF quality (1-100) |
+| `--strip-metadata` | `STRIP_METADATA` | `true` | Strip non-essential EXIF/XMP metadata on image export |
+| `--max-input-pixels` | `MAX_INPUT_PIXELS` | `100000000` | Maximum allowed input image pixels (`0` = unlimited) |
+| `--metadata-mem-cache-size` | `METADATA_MEM_CACHE_SIZE` | `16MiB` | In-memory LRU cache size for metadata JSON responses (`0` = disabled) |
 
 Environment files are loaded in the following order (later files take precedence):
 `.env.{GO_ENV}.local` → `.env.local` → `.env.{GO_ENV}` → `.env`
@@ -162,9 +168,11 @@ Cache keys are derived from the media path and query parameters, and stored in 2
 **Eviction:** a background sweeper runs every `CACHE_SWEEP_INTERVAL` and:
 - deletes entries older than `CACHE_TTL`
 - evicts oldest-read entries until the cache fits within `CACHE_MAX_SIZE`
-- reads (cache hits) refresh an entry's timestamp, so hot entries survive eviction
+- reads (cache hits) refresh an entry's timestamp once it ages past `CACHE_TOUCH_INTERVAL`, so hot entries survive eviction without incurring write IOPS on every hit
 
-**Upstream revalidation:** cached originals are considered fresh for `UPSTREAM_REVALIDATION_TTL`. Once expired, the upstream is revalidated with a conditional GET (`If-None-Match`/`If-Modified-Since`): a `304` refreshes freshness, a `200` replaces the cached original, and an upstream error falls back to serving the stale entry. Origins that don't send validators simply serve from cache until eviction. Note that processed result/metadata caches are only TTL-bounded — they are not invalidated when an upstream original changes.
+**Upstream revalidation:** cached originals are considered fresh for `UPSTREAM_REVALIDATION_TTL`. Once expired, when `STALE_WHILE_REVALIDATE=true` (default), the cached entry is served immediately while a coalesced background conditional GET (`If-None-Match`/`If-Modified-Since`) updates freshness (`304`) or replaces the entry (`200`). When `STALE_WHILE_REVALIDATE=false`, revalidation runs synchronously before serving. Origins that don't send validators simply serve from cache until eviction. Note that processed result/metadata caches are only TTL-bounded — they are not invalidated when an upstream original changes.
+
+The Docker image is based on `debian:bookworm-slim` with `libvips42` (including Poppler for PDF support) and preloads `jemalloc` to minimize C heap fragmentation under concurrent image processing.
 
 ## Observability
 
@@ -233,5 +241,5 @@ task test:e2e    # end-to-end tests
 task podman-buildx
 ```
 
-The Docker image is based on Alpine and includes `vips` and `vips-poppler` for PDF support.
+The Docker image is based on Debian (`debian:bookworm-slim`) and includes `libvips42` (with Poppler for PDF support) and `libjemalloc2`.
 

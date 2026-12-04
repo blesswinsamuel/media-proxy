@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
@@ -30,17 +31,27 @@ var (
 
 const maxResponseBodySize = 100 * 1024 * 1024 // 100 MB
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 type HTTPLoader struct {
 	baseURL string
 	client  *http.Client
 }
 
 func NewHTTPLoader(baseURL string) *HTTPLoader {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 64
 	return &HTTPLoader{
 		baseURL: baseURL,
 		client: &http.Client{
 			Timeout:   20 * time.Second,
-			Transport: &http.Transport{},
+			Transport: transport,
 		},
 	}
 }
@@ -127,6 +138,58 @@ func (l *HTTPLoader) getMediaWithValidators(ctx context.Context, mediaPath strin
 	return bodyBytes, metaFromResponse(resp), nil
 }
 
+// GetMediaToWriter performs a GET (conditional when validators are non-empty)
+// and streams the response body directly into the writer returned by openWriter
+// without buffering the full body in memory. Returns ErrNotModified on 304
+// without calling openWriter.
+func (l *HTTPLoader) GetMediaToWriter(ctx context.Context, mediaPath string, etag, lastModified string, openWriter func() (io.WriteCloser, error)) (*MediaMeta, error) {
+	startTime := time.Now()
+	statusCode := 0
+	defer func() {
+		loaderDuration.WithLabelValues(fmt.Sprintf("%d", statusCode)).Observe(time.Since(startTime).Seconds())
+	}()
+	log.Debug().Msgf("Fetching image from %s%s", l.baseURL, mediaPath)
+
+	resp, err := l.do(ctx, http.MethodGet, mediaPath, MediaMeta{ETag: etag, LastModified: lastModified})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	statusCode = resp.StatusCode
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, ErrNotModified
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024))
+		if err != nil {
+			body = []byte(fmt.Sprintf("failed to read response body: %s", resp.Status))
+		}
+		return nil, fmt.Errorf("failed to fetch image %q: %s. Body: %q", mediaPath, resp.Status, body)
+	}
+
+	w, err := openWriter()
+	if err != nil {
+		return nil, err
+	}
+
+	bufPtr := copyBufPool.Get().(*[]byte)
+	written, copyErr := io.CopyBuffer(w, io.LimitReader(resp.Body, maxResponseBodySize), *bufPtr)
+	copyBufPool.Put(bufPtr)
+	if copyErr != nil {
+		if d, ok := w.(interface{ Discard() }); ok {
+			d.Discard()
+		} else {
+			w.Close()
+		}
+		return nil, fmt.Errorf("failed to stream response body: %w", copyErr)
+	}
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("failed to commit response body: %w", err)
+	}
+	loaderResponseSize.Observe(float64(written))
+	return metaFromResponse(resp), nil
+}
+
 // GetMediaStream streams the upstream response body directly to the response
 // writer, sniffing the content type if the upstream does not provide one. The
 // body is limited to maxResponseBodySize. cacheWriter, when non-nil, is
@@ -170,9 +233,10 @@ func (l *HTTPLoader) GetMediaStream(ctx context.Context, mediaPath string, w htt
 	}
 	w.WriteHeader(http.StatusOK)
 
+	bufPtr := copyBufPool.Get().(*[]byte)
 	var copyErr error
 	if cacheWriter != nil {
-		_, copyErr = io.Copy(io.MultiWriter(w, cacheWriter), reader)
+		_, copyErr = io.CopyBuffer(io.MultiWriter(w, cacheWriter), reader, *bufPtr)
 		if copyErr != nil {
 			// discard the partial cache entry
 			if d, ok := cacheWriter.(interface{ Discard() }); ok {
@@ -184,8 +248,9 @@ func (l *HTTPLoader) GetMediaStream(ctx context.Context, mediaPath string, w htt
 			log.Warn().Err(err).Msg("failed to commit streamed media to cache")
 		}
 	} else {
-		_, copyErr = io.Copy(w, reader)
+		_, copyErr = io.CopyBuffer(w, reader, *bufPtr)
 	}
+	copyBufPool.Put(bufPtr)
 	if copyErr != nil {
 		// headers are already written; nothing to recover, just log
 		log.Warn().Err(copyErr).Msg("failed to stream media response")

@@ -22,6 +22,7 @@ func GetOriginalMeta(mc MetaCache, key string) (OriginalMeta, error) {
 	if err != nil || data == nil {
 		return OriginalMeta{}, err
 	}
+	defer PutBuf(data)
 	var meta OriginalMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return OriginalMeta{}, fmt.Errorf("failed to parse original meta: %w", err)

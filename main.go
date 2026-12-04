@@ -74,9 +74,9 @@ func main() {
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-files
 		MaxCacheFiles: 0,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-mem
-		MaxCacheMem: 50 * 1024 * 1024,
+		MaxCacheMem: 0,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max
-		MaxCacheSize: 100,
+		MaxCacheSize: 0,
 		// https://www.libvips.org/API/current/libvips-vips.html#vips-leak-set
 		ReportLeaks: debugEnabled,
 		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-trace
@@ -92,10 +92,16 @@ func main() {
 		log.Warn().Err(err).Msg("failed to parse cache-max-size, ignoring")
 		maxCacheSize = 0
 	}
+	metadataMemCacheSize, err := config.MetadataMemCacheSizeBytes()
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to parse metadata-mem-cache-size, ignoring")
+		metadataMemCacheSize = 0
+	}
 	cacheOptions := cache.FsCacheOptions{
 		TTL:           config.CacheTTL,
 		MaxSize:       maxCacheSize,
 		SweepInterval: config.CacheSweepInterval,
+		TouchInterval: config.CacheTouchInterval,
 	}
 
 	var loaderCache, metadataCache, resultCache cache.Cache
@@ -111,21 +117,33 @@ func main() {
 		metadataCache = cache.NewNoopCache()
 		resultCache = cache.NewNoopCache()
 	}
+	defer func() {
+		for _, c := range []cache.Cache{loaderCache, metadataCache, resultCache} {
+			if s, ok := c.(interface{ Stop() }); ok {
+				s.Stop()
+			}
+		}
+	}()
 
 	mediaProcessor := mediaprocessor.NewMediaProcessor(mediaprocessor.MediaProcessorConfig{
-		AvifEffort:  config.AvifEffort,
-		AvifQuality: config.AvifQuality,
+		AvifEffort:     config.AvifEffort,
+		AvifQuality:    config.AvifQuality,
+		MaxInputPixels: config.MaxInputPixels,
+		StripMetadata:  config.StripMetadata.Value,
 	})
 	loader := loader.NewHTTPLoader(config.BaseURL)
 
 	server := server.NewServer(server.ServerConfig{
-		Host:            config.Host,
-		Port:            config.Port,
-		MetricsPort:     config.MetricsPort,
-		Secret:          config.Secret,
-		EnableUnsafe:    bool(config.EnableUnsafe.Value),
-		Concurrency:     config.Concurrency,
-		RevalidationTTL: config.RevalidationTTL,
+		Host:                 config.Host,
+		Port:                 config.Port,
+		MetricsPort:          config.MetricsPort,
+		Secret:               config.Secret,
+		EnableUnsafe:         bool(config.EnableUnsafe.Value),
+		Concurrency:          config.Concurrency,
+		RevalidationTTL:      config.RevalidationTTL,
+		StaleWhileRevalidate: config.StaleWhileRevalidate.Value,
+		AsyncAvif:            config.AsyncAvif.Value,
+		MetadataMemCacheSize: metadataMemCacheSize,
 	}, mediaProcessor, loader, loaderCache, metadataCache, resultCache)
 
 	// Start the server

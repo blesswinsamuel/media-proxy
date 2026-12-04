@@ -1,8 +1,7 @@
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 
 WORKDIR /app
 
-# RUN apk add --no-cache git build-base pkgconfig vips-dev
 RUN apt-get update && apt-get install -y gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu && apt-get clean
 RUN dpkg --add-architecture arm64 && dpkg --add-architecture amd64
 
@@ -25,13 +24,16 @@ RUN if [ "${TARGETARCH}" = "arm64" ] ; then \
     fi ; \
     CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o media-proxy .
 
-# FROM debian:bookworm-slim
+FROM debian:bookworm-slim
 
-# RUN apt-get update && apt-get install -y libvips && apt-get clean
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libvips42 libjemalloc2 && \
+    rm -rf /var/lib/apt/lists/* && \
+    ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so.2
 
-FROM alpine:3.23
-
-RUN apk add --no-cache gcompat vips vips-poppler
+ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2
+ENV MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000"
+ENV VIPS_DISC_THRESHOLD="10m"
 
 COPY --from=builder /app/media-proxy /go/bin/media-proxy
 

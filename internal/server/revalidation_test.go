@@ -256,3 +256,72 @@ func TestServeRawRangeRequest(t *testing.T) {
 		t.Errorf("range request should be served from cache, upstream requests = %d", requests.Load())
 	}
 }
+
+func TestGetOriginalImageStaleWhileRevalidate(t *testing.T) {
+	var content atomic.Value
+	content.Store([]byte("version-1"))
+	var requests atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if n > 1 {
+			// Slow down background revalidation slightly so we prove the caller didn't wait.
+			time.Sleep(30 * time.Millisecond)
+		}
+		w.Header().Set("ETag", fmt.Sprintf(`"v%d"`, n))
+		w.Write(content.Load().([]byte))
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+	loaderCache, l := newTestOriginals(t, upstream)
+	t.Cleanup(func() { loaderCache.(*cache.FsCache).Stop() })
+
+	s := &server{
+		loader:      l,
+		loaderCache: loaderCache,
+		config: ServerConfig{
+			RevalidationTTL:      time.Hour,
+			StaleWhileRevalidate: true,
+		},
+	}
+	ctx := context.Background()
+
+	got, err := s.getOriginalImage(ctx, "/swr.jpg")
+	if err != nil {
+		t.Fatalf("initial getOriginalImage error: %v", err)
+	}
+	if !bytes.Equal(got, []byte("version-1")) {
+		t.Fatalf("got %q, want version-1", got)
+	}
+
+	// Expire freshness and change upstream payload
+	key := cache.Sha256Hash("/swr.jpg")
+	meta, _ := cache.GetOriginalMeta(loaderCache.(cache.MetaCache), key)
+	meta.FreshUntil = time.Now().Add(-time.Minute).Unix()
+	_ = cache.SetOriginalMeta(loaderCache.(cache.MetaCache), key, meta)
+	content.Store([]byte("version-2"))
+
+	// Immediate call must return stale entry without waiting for slow upstream
+	start := time.Now()
+	got, err = s.getOriginalImage(ctx, "/swr.jpg")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("SWR getOriginalImage error: %v", err)
+	}
+	if !bytes.Equal(got, []byte("version-1")) {
+		t.Errorf("expected stale version-1 immediately, got %q", got)
+	}
+	if elapsed > 25*time.Millisecond {
+		t.Errorf("SWR call blocked for %v; expected immediate stale return", elapsed)
+	}
+
+	// Wait for background revalidation to replace cached file
+	s.bgWg.Wait()
+	got, err = s.getOriginalImage(ctx, "/swr.jpg")
+	if err != nil {
+		t.Fatalf("post-SWR getOriginalImage error: %v", err)
+	}
+	if !bytes.Equal(got, []byte("version-2")) {
+		t.Errorf("expected updated version-2 after background SWR, got %q", got)
+	}
+}

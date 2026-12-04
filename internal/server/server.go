@@ -5,15 +5,16 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
@@ -26,7 +27,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
+
+const immutableCacheControl = "public, max-age=31536000, immutable"
 
 var (
 	requestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
@@ -46,16 +51,37 @@ var (
 		Name: "media_proxy_network_conns_count_total",
 		Help: "Network connections count",
 	}, []string{"state"})
+	processingWeightInUse = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "media_proxy_processing_weight_in_use",
+		Help: "Current weighted processing units in use",
+	})
+	cacheHitsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "media_proxy_cache_hits_total",
+		Help: "Total cache hits by cache tier",
+	}, []string{"cache"})
+	cacheMissesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "media_proxy_cache_misses_total",
+		Help: "Total cache misses by cache tier",
+	}, []string{"cache"})
 )
 
 type ServerConfig struct {
-	Host            string
-	Port            string
-	MetricsPort     string
-	Secret          string
-	EnableUnsafe    bool
-	Concurrency     int
-	RevalidationTTL time.Duration
+	Host                 string
+	Port                 string
+	MetricsPort          string
+	Secret               string
+	EnableUnsafe         bool
+	Concurrency          int
+	RevalidationTTL      time.Duration
+	StaleWhileRevalidate bool
+	AsyncAvif            bool
+	MetadataMemCacheSize int64
+}
+
+type avifJob struct {
+	mediaPath       string
+	params          mediaprocessor.TransformOptions
+	resultKeyHashed string
 }
 
 type server struct {
@@ -63,10 +89,28 @@ type server struct {
 	loader             loader.Loader
 	config             ServerConfig
 	srv                *http.Server
+	metricsSrv         *http.Server
 	maxConnectionCount int
 	loaderCache        cache.Cache
 	metadataCache      cache.Cache
 	resultCache        cache.Cache
+
+	processSem    *semaphore.Weighted
+	processBudget int64
+	metadataLRU   *cache.MemLRU
+
+	originalSF singleflight.Group
+	revalSF    singleflight.Group
+	resultSF   singleflight.Group
+	metadataSF singleflight.Group
+
+	avifQueue   chan avifJob
+	avifMu      sync.Mutex
+	avifPending map[string]struct{}
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWg     sync.WaitGroup
 }
 
 func NewServer(config ServerConfig, mediaProcessor *mediaprocessor.MediaProcessor, loader loader.Loader, loaderCache cache.Cache, metadataCache cache.Cache, resultCache cache.Cache) *server {
@@ -88,6 +132,10 @@ func NewServer(config ServerConfig, mediaProcessor *mediaprocessor.MediaProcesso
 			}
 		},
 	}
+
+	processBudget := int64(max(1, config.Concurrency)) * 2
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+
 	s := &server{
 		config:             config,
 		mediaProcessor:     mediaProcessor,
@@ -97,12 +145,22 @@ func NewServer(config ServerConfig, mediaProcessor *mediaprocessor.MediaProcesso
 		loaderCache:        loaderCache,
 		metadataCache:      metadataCache,
 		resultCache:        resultCache,
+		processSem:         semaphore.NewWeighted(processBudget),
+		processBudget:      processBudget,
+		metadataLRU:        cache.NewMemLRU(config.MetadataMemCacheSize),
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
 	}
-	mux.Use(middleware.ThrottleWithOpts(middleware.ThrottleOpts{
-		Limit:          s.maxConnectionCount,
-		BacklogLimit:   200,
-		BacklogTimeout: 60 * time.Second,
-	}))
+
+	if _, isNoop := resultCache.(*cache.NoopCache); config.AsyncAvif && !isNoop && resultCache != nil {
+		s.avifQueue = make(chan avifJob, 64)
+		s.avifPending = make(map[string]struct{})
+		s.bgWg.Add(1)
+		go s.avifWorker()
+	}
+
+	// Note: no global router throttle — cache hits and raw streams bypass the
+	// processing semaphore and serve concurrently at full speed.
 	mux.Use(middleware.RequestID)
 	mux.Use(prometheusMiddleware)
 	mux.HandleFunc("/{signature}/metadata/*", s.handleMetadataRequest)
@@ -118,6 +176,14 @@ type statusWriter struct {
 func (w *statusWriter) WriteHeader(code int) {
 	w.statusCode = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(w.ResponseWriter, r)
 }
 
 func (s *server) health(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +204,18 @@ func prometheusMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *server) Start() {
+	metricsMux := chi.NewRouter()
+	metricsMux.HandleFunc("/health", s.health)
+	metricsMux.Handle("/metrics", promhttp.Handler())
+	s.metricsSrv = &http.Server{
+		Addr:              ":" + s.config.MetricsPort,
+		Handler:           metricsMux,
+		ReadTimeout:       5 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	go func() {
 		log.Info().Msgf("Server listening on port %s", s.srv.Addr)
 		if err := s.srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -145,19 +223,8 @@ func (s *server) Start() {
 		}
 	}()
 	go func() {
-		mux := chi.NewRouter()
-		mux.HandleFunc("/health", s.health)
-		mux.Handle("/metrics", promhttp.Handler())
-		srv := &http.Server{
-			Addr:              ":" + s.config.MetricsPort,
-			Handler:           mux,
-			ReadTimeout:       5 * time.Second,
-			ReadHeaderTimeout: 5 * time.Second,
-			WriteTimeout:      10 * time.Second,
-			IdleTimeout:       120 * time.Second,
-		}
-		log.Info().Msgf("Metrics server listening on port %s", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Info().Msgf("Metrics server listening on port %s", s.metricsSrv.Addr)
+		if err := s.metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal().Err(err).Msg("")
 		}
 	}()
@@ -166,7 +233,24 @@ func (s *server) Start() {
 func (s *server) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s.srv.Shutdown(ctx)
+	if s.srv != nil {
+		_ = s.srv.Shutdown(ctx)
+	}
+	if s.metricsSrv != nil {
+		_ = s.metricsSrv.Shutdown(ctx)
+	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 type HTTPError struct {
@@ -186,6 +270,19 @@ func NewHTTPError(code int, message string, err error) *HTTPError {
 		Message:   message,
 		OrigError: err,
 	}
+}
+
+func writeRequestError(w http.ResponseWriter, err error) {
+	if errors.Is(err, mediaprocessor.ErrImageTooLarge) {
+		http.Error(w, "Image exceeds maximum allowed dimensions", http.StatusUnprocessableEntity)
+		return
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		http.Error(w, httpErr.Message, httpErr.Code)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusInternalServerError)
 }
 
 type RequestInfo[T any] struct {
@@ -226,75 +323,79 @@ func getRequestInfo[T any](s *server, r *http.Request, requestType string, parse
 	}, nil
 }
 
-// getOriginalImage returns the original bytes for the given media path.
-// On loader-cache hits, the entry is served as-is while it is fresh; once its
-// freshness TTL expires, the upstream is revalidated with a conditional GET
-// (ETag/Last-Modified). A 304 refreshes freshness, a 200 replaces the entry,
-// and an upstream error falls back to serving the stale entry.
-func (s *server) getOriginalImage(ctx context.Context, mediaPath string) ([]byte, error) {
-	key := cache.Sha256Hash(mediaPath)
-	mc, hasMeta := s.loaderCache.(cache.MetaCache)
+func (s *server) workContext(reqCtx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := context.WithoutCancel(reqCtx)
+	if s.bgCtx != nil {
+		ctx, cancel := context.WithTimeout(base, timeout)
+		stop := context.AfterFunc(s.bgCtx, cancel)
+		return ctx, func() {
+			stop()
+			cancel()
+		}
+	}
+	return context.WithTimeout(base, timeout)
+}
+
+func (s *server) transformWeight(mediaPath string, params *mediaprocessor.TransformOptions) int64 {
+	if params.OutputFormat == "avif" || params.Read.Dpi > 0 || params.Read.Page > 0 || strings.HasSuffix(strings.ToLower(mediaPath), ".pdf") {
+		return 4
+	}
+	if params.OutputFormat == "png" || params.Resize == nil || params.Resize.Width > 1200 || params.Resize.Height > 1200 {
+		return 2
+	}
+	return 1
+}
+
+func (s *server) metadataWeight(params *mediaprocessor.MetadataOptions) int64 {
+	if params.Read.Dpi > 0 || params.Read.Page > 0 {
+		return 2
+	}
+	return 1
+}
+
+func (s *server) acquireProcessSlot(ctx context.Context, weight int64) (func(), error) {
+	if s.processSem == nil {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w := weight
+	if w < 1 {
+		w = 1
+	}
+	if s.processBudget > 0 && w > s.processBudget {
+		w = s.processBudget
+	}
+	if err := s.processSem.Acquire(ctx, w); err != nil {
+		return nil, err
+	}
+	processingWeightInUse.Add(float64(w))
+	return func() {
+		processingWeightInUse.Sub(float64(w))
+		s.processSem.Release(w)
+	}, nil
+}
+
+type originalSource struct {
+	FilePath string
+	Data     []byte
+	shared   bool
+}
+
+func (o originalSource) Release() {
+	if o.Data != nil && !o.shared {
+		cache.PutBuf(o.Data)
+	}
+}
+
+func (s *server) fetchAndCacheOriginalToDisk(ctx context.Context, mediaPath, key string, sc cache.StreamCache, mc cache.MetaCache, hasMeta bool) error {
 	revalidationEnabled := s.config.RevalidationTTL > 0
-
-	if hasMeta {
-		cached, err := s.loaderCache.Get(key)
-		if err != nil {
-			return nil, NewHTTPError(http.StatusInternalServerError, "Failed to fetch from cache", err)
-		}
-		if cached != nil {
-			meta, err := cache.GetOriginalMeta(mc, key)
-			if err != nil {
-				log.Warn().Err(err).Msg("Failed to read original meta")
-				meta = cache.OriginalMeta{}
-			}
-			hasValidators := meta.ETag != "" || meta.LastModified != ""
-			fresh := meta.FreshUntil > time.Now().Unix()
-			if fresh || !hasValidators || !revalidationEnabled {
-				return cached, nil
-			}
-
-			data, newMeta, err := s.loader.GetMediaValidated(ctx, mediaPath, meta.ETag, meta.LastModified)
-			if errors.Is(err, loader.ErrNotModified) {
-				meta.FreshUntil = time.Now().Add(s.config.RevalidationTTL).Unix()
-				if err := cache.SetOriginalMeta(mc, key, meta); err != nil {
-					log.Warn().Err(err).Msg("Failed to update original meta after revalidation")
-				}
-				log.Debug().Str("mediaPath", mediaPath).Msg("Upstream revalidation: not modified")
-				return cached, nil
-			}
-			if err != nil {
-				// upstream unavailable: serve the stale entry
-				log.Warn().Err(err).Msg("Failed to revalidate with upstream, serving stale entry")
-				return cached, nil
-			}
-			if err := s.loaderCache.Put(key, data); err != nil {
-				return nil, NewHTTPError(http.StatusInternalServerError, "Failed to store in cache", err)
-			}
-			if newMeta != nil {
-				if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
-					ETag:         newMeta.ETag,
-					LastModified: newMeta.LastModified,
-					FreshUntil:   time.Now().Add(s.config.RevalidationTTL).Unix(),
-				}); err != nil {
-					log.Warn().Err(err).Msg("Failed to store original meta")
-				}
-			} else {
-				// upstream stopped sending validators; drop revalidation state
-				if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{}); err != nil {
-					log.Warn().Err(err).Msg("Failed to clear original meta")
-				}
-			}
-			return data, nil
-		}
-	}
-
-	// cache miss (or no meta support)
-	data, meta, err := s.loader.GetMedia(ctx, mediaPath)
+	meta, err := s.loader.GetMediaToWriter(ctx, mediaPath, "", "", func() (io.WriteCloser, error) {
+		return sc.NewWriter(key)
+	})
 	if err != nil {
-		return nil, NewHTTPError(http.StatusInternalServerError, "Failed to fetch image", err)
-	}
-	if err := s.loaderCache.Put(key, data); err != nil {
-		return nil, NewHTTPError(http.StatusInternalServerError, "Failed to store in cache", err)
+		return NewHTTPError(http.StatusInternalServerError, "Failed to fetch image", err)
 	}
 	if hasMeta && revalidationEnabled && meta != nil {
 		if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
@@ -305,54 +406,240 @@ func (s *server) getOriginalImage(ctx context.Context, mediaPath string) ([]byte
 			log.Warn().Err(err).Msg("Failed to store original meta")
 		}
 	}
-	return data, nil
+	return nil
 }
 
-func concatenateContentTypeAndData(contentType string, data []byte) []byte {
-	sizeBytes := make([]byte, 4, 4+len(contentType)+len(data))
-	binary.LittleEndian.PutUint32(sizeBytes, uint32(len(contentType)))
-	concatenatedBytes := append(sizeBytes, contentType...)
-	concatenatedBytes = append(concatenatedBytes, data...)
-	return concatenatedBytes
-}
-
-func getContentTypeAndData(concatenatedBytes []byte) (string, []byte) {
-	size := binary.LittleEndian.Uint32(concatenatedBytes[:4])
-	contentType := string(concatenatedBytes[4 : 4+size])
-	data := concatenatedBytes[4+size:]
-	return contentType, data
-}
-
-// serveCachedResult streams a cached result file (4-byte content-type length
-// header + content-type + data) directly from disk. Returns false if the
-// cached entry could not be read, so the caller can fall back to the
-// buffered path.
-//
-// Only the data after the header is served: http.ServeContent rewinds a
-// ReadSeeker to offset 0 (to size it) before reading, so passing the file
-// itself would resend the header as the first body bytes.
-func serveCachedResult(w http.ResponseWriter, r *http.Request, reader cache.ReadSeekCloserAt) bool {
-	defer reader.Close()
-	header := make([]byte, 4)
-	if _, err := io.ReadFull(reader, header); err != nil {
-		return false
+func (s *server) revalidateOriginalToDisk(ctx context.Context, mediaPath, key string, sc cache.StreamCache, mc cache.MetaCache, meta cache.OriginalMeta) error {
+	newMeta, err := s.loader.GetMediaToWriter(ctx, mediaPath, meta.ETag, meta.LastModified, func() (io.WriteCloser, error) {
+		return sc.NewWriter(key)
+	})
+	if errors.Is(err, loader.ErrNotModified) {
+		meta.FreshUntil = time.Now().Add(s.config.RevalidationTTL).Unix()
+		if err := cache.SetOriginalMeta(mc, key, meta); err != nil {
+			log.Warn().Err(err).Msg("Failed to update original meta after revalidation")
+		}
+		log.Debug().Str("mediaPath", mediaPath).Msg("Upstream revalidation: not modified")
+		return nil
 	}
-	size := int64(binary.LittleEndian.Uint32(header))
-	contentTypeBytes := make([]byte, size)
-	if _, err := io.ReadFull(reader, contentTypeBytes); err != nil {
-		return false
-	}
-	end, err := reader.Seek(0, io.SeekEnd)
 	if err != nil {
-		return false
+		log.Warn().Err(err).Msg("Failed to revalidate with upstream, serving stale entry")
+		return nil
 	}
-	offset := 4 + size
-	if end <= offset {
-		return false
+	if newMeta != nil {
+		if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
+			ETag:         newMeta.ETag,
+			LastModified: newMeta.LastModified,
+			FreshUntil:   time.Now().Add(s.config.RevalidationTTL).Unix(),
+		}); err != nil {
+			log.Warn().Err(err).Msg("Failed to store original meta")
+		}
+	} else {
+		if err := cache.SetOriginalMeta(mc, key, cache.OriginalMeta{}); err != nil {
+			log.Warn().Err(err).Msg("Failed to clear original meta")
+		}
 	}
-	w.Header().Set("Content-Type", string(contentTypeBytes))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, "", time.Time{}, io.NewSectionReader(reader, offset, end-offset))
+	return nil
+}
+
+func (s *server) revalidateOriginalAsync(mediaPath, key string, sc cache.StreamCache, mc cache.MetaCache, meta cache.OriginalMeta) {
+	if s.bgCtx != nil && s.bgCtx.Err() != nil {
+		return
+	}
+	s.bgWg.Add(1)
+	go func() {
+		defer s.bgWg.Done()
+		_, _, _ = s.revalSF.Do(key, func() (any, error) {
+			base := s.bgCtx
+			if base == nil {
+				base = context.Background()
+			}
+			ctx, cancel := context.WithTimeout(base, 20*time.Second)
+			defer cancel()
+			return nil, s.revalidateOriginalToDisk(ctx, mediaPath, key, sc, mc, meta)
+		})
+	}()
+}
+
+// getOriginalSource returns either a direct disk path (when backed by a
+// FilePathCache + StreamCache, avoiding buffering into Go memory) or an
+// in-memory byte slice for non-file caches (e.g. NoopCache).
+func (s *server) getOriginalSource(ctx context.Context, mediaPath string) (originalSource, error) {
+	key := cache.Sha256Hash(mediaPath)
+	mc, hasMeta := s.loaderCache.(cache.MetaCache)
+	revalidationEnabled := s.config.RevalidationTTL > 0
+
+	fpc, isFileCache := s.loaderCache.(cache.FilePathCache)
+	sc, isStreamCache := s.loaderCache.(cache.StreamCache)
+
+	if isFileCache && isStreamCache {
+		fp, err := fpc.GetPath(key)
+		if err != nil {
+			return originalSource{}, NewHTTPError(http.StatusInternalServerError, "Failed to fetch from cache", err)
+		}
+		if fp != "" {
+			if !hasMeta || !revalidationEnabled {
+				cacheHitsTotal.WithLabelValues("original").Inc()
+				return originalSource{FilePath: fp}, nil
+			}
+			meta, err := cache.GetOriginalMeta(mc, key)
+			if err != nil {
+				log.Warn().Err(err).Msg("Failed to read original meta")
+				meta = cache.OriginalMeta{}
+			}
+			hasValidators := meta.ETag != "" || meta.LastModified != ""
+			fresh := meta.FreshUntil > time.Now().Unix()
+			if fresh || !hasValidators {
+				cacheHitsTotal.WithLabelValues("original").Inc()
+				return originalSource{FilePath: fp}, nil
+			}
+			if s.config.StaleWhileRevalidate {
+				cacheHitsTotal.WithLabelValues("original").Inc()
+				s.revalidateOriginalAsync(mediaPath, key, sc, mc, meta)
+				return originalSource{FilePath: fp}, nil
+			}
+
+			// Synchronous revalidation (coalesced via singleflight)
+			wctx, cancel := s.workContext(ctx, 25*time.Second)
+			defer cancel()
+			v, err, _ := s.originalSF.Do("reval:"+key, func() (any, error) {
+				if err := s.revalidateOriginalToDisk(wctx, mediaPath, key, sc, mc, meta); err != nil {
+					return "", err
+				}
+				return fpc.GetPath(key)
+			})
+			if err != nil {
+				return originalSource{}, err
+			}
+			if newPath, _ := v.(string); newPath != "" {
+				fp = newPath
+			}
+			return originalSource{FilePath: fp}, nil
+		}
+
+		// Cache miss: coalesce concurrent fetches and stream straight to disk
+		cacheMissesTotal.WithLabelValues("original").Inc()
+		if err := ctx.Err(); err != nil {
+			return originalSource{}, err
+		}
+		wctx, cancel := s.workContext(ctx, 25*time.Second)
+		defer cancel()
+		v, err, _ := s.originalSF.Do(key, func() (any, error) {
+			if existing, err := fpc.GetPath(key); err == nil && existing != "" {
+				return existing, nil
+			}
+			if err := s.fetchAndCacheOriginalToDisk(wctx, mediaPath, key, sc, mc, hasMeta); err != nil {
+				return "", err
+			}
+			newPath, err := fpc.GetPath(key)
+			if err != nil {
+				return "", NewHTTPError(http.StatusInternalServerError, "Failed to fetch from cache", err)
+			}
+			return newPath, nil
+		})
+		if err != nil {
+			return originalSource{}, err
+		}
+		return originalSource{FilePath: v.(string)}, nil
+	}
+
+	// Non-file cache path (e.g. NoopCache): coalesce in-memory upstream fetches
+	if hasMeta {
+		cached, err := s.loaderCache.Get(key)
+		if err != nil {
+			return originalSource{}, NewHTTPError(http.StatusInternalServerError, "Failed to fetch from cache", err)
+		}
+		if cached != nil {
+			cacheHitsTotal.WithLabelValues("original").Inc()
+			return originalSource{Data: cached}, nil
+		}
+	}
+
+	cacheMissesTotal.WithLabelValues("original").Inc()
+	if err := ctx.Err(); err != nil {
+		return originalSource{}, err
+	}
+	wctx, cancel := s.workContext(ctx, 25*time.Second)
+	defer cancel()
+	v, err, shared := s.originalSF.Do(key, func() (any, error) {
+		data, meta, err := s.loader.GetMedia(wctx, mediaPath)
+		if err != nil {
+			return nil, NewHTTPError(http.StatusInternalServerError, "Failed to fetch image", err)
+		}
+		if err := s.loaderCache.Put(key, data); err != nil {
+			return nil, NewHTTPError(http.StatusInternalServerError, "Failed to store in cache", err)
+		}
+		if hasMeta && revalidationEnabled && meta != nil {
+			_ = cache.SetOriginalMeta(mc, key, cache.OriginalMeta{
+				ETag:         meta.ETag,
+				LastModified: meta.LastModified,
+				FreshUntil:   time.Now().Add(s.config.RevalidationTTL).Unix(),
+			})
+		}
+		return data, nil
+	})
+	if err != nil {
+		return originalSource{}, err
+	}
+	return originalSource{Data: v.([]byte), shared: shared}, nil
+}
+
+// getOriginalImage returns the original bytes for the given media path.
+// Retained for callers/tests expecting the raw slice; production handlers use
+// getOriginalSource to stream from disk without buffering into Go memory.
+func (s *server) getOriginalImage(ctx context.Context, mediaPath string) ([]byte, error) {
+	src, err := s.getOriginalSource(ctx, mediaPath)
+	if err != nil {
+		return nil, err
+	}
+	if src.FilePath != "" {
+		return os.ReadFile(src.FilePath)
+	}
+	return src.Data, nil
+}
+
+func contentTypeForFormat(format string) string {
+	switch format {
+	case "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "avif":
+		return "image/avif"
+	case "webp":
+		return "image/webp"
+	case "apng":
+		return "image/apng"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// serveCachedFile streams a cached result directly from reader using
+// http.ServeContent (enabling kernel sendfile(2), Range requests, and ETag/304
+// revalidation).
+func serveCachedFile(w http.ResponseWriter, r *http.Request, reader cache.ReadSeekCloserAt, contentType, etag, cacheControl string, varyAccept bool) bool {
+	defer reader.Close()
+	var modTime time.Time
+	if st, ok := reader.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if info, err := st.Stat(); err == nil {
+			if info.Size() == 0 {
+				return false
+			}
+			modTime = info.ModTime()
+		}
+	}
+	if cacheControl == "" {
+		cacheControl = immutableCacheControl
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", cacheControl)
+	if etag != "" {
+		w.Header().Set("ETag", `"`+etag+`"`)
+	}
+	if varyAccept {
+		w.Header().Add("Vary", "Accept")
+	}
+	http.ServeContent(w, r, "", modTime, reader)
 	return true
 }
 

@@ -211,3 +211,68 @@ func TestOriginalMetaRoundTrip(t *testing.T) {
 		t.Errorf("GetOriginalMeta = %+v, want %+v", got, meta)
 	}
 }
+
+func TestFsCacheGetPathAndDebouncedTouch(t *testing.T) {
+	dir := t.TempDir()
+	c := NewFsCache(dir, FsCacheOptions{
+		TTL:           0,
+		SweepInterval: time.Minute,
+		TouchInterval: 10 * time.Minute,
+	}).(*FsCache)
+	defer c.Stop()
+
+	key := Sha256Hash("debounced-touch")
+	if p, err := c.GetPath("nonexistent"); err != nil || p != "" {
+		t.Fatalf("GetPath(missing) = %q, %v, want '', nil", p, err)
+	}
+	if err := c.Put(key, []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Backdate by 1 minute (< TouchInterval 10m): read must NOT bump mtime.
+	oneMinAgo := time.Now().Add(-1 * time.Minute).Truncate(time.Second)
+	_ = os.Chtimes(c.path(key), oneMinAgo, oneMinAgo)
+	p, err := c.GetPath(key)
+	if err != nil || p != c.path(key) {
+		t.Fatalf("GetPath = %q, %v", p, err)
+	}
+	info, _ := os.Stat(p)
+	if info.ModTime().After(oneMinAgo.Add(5 * time.Second)) {
+		t.Errorf("fresh entry mtime was touched prematurely: %v (was %v)", info.ModTime(), oneMinAgo)
+	}
+
+	// Backdate by 1 hour (> TouchInterval 10m): read MUST bump mtime.
+	oneHourAgo := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(c.path(key), oneHourAgo, oneHourAgo)
+	if _, err := c.GetPath(key); err != nil {
+		t.Fatal(err)
+	}
+	info, _ = os.Stat(p)
+	if time.Since(info.ModTime()) > time.Minute {
+		t.Errorf("stale entry mtime was not touched: %v", info.ModTime())
+	}
+}
+
+func TestFsCacheSetMetaDoesNotInflateCounters(t *testing.T) {
+	opts, dir := testCacheOptions(t)
+	opts.TTL = 0
+	c := NewFsCache(dir, opts).(*FsCache)
+	defer c.Stop()
+
+	key := Sha256Hash("meta-counter-test")
+	if err := c.Put(key, []byte("123456")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetMeta(key, []byte(`{"etag":"v1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetMeta(key, []byte(`{"etag":"v2"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.count.Load(); got != 1 {
+		t.Errorf("count = %d, want 1", got)
+	}
+	if got := c.size.Load(); got != 6 {
+		t.Errorf("size = %d, want 6", got)
+	}
+}
