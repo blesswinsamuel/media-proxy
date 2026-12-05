@@ -2,10 +2,14 @@
 package mediaproxy
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -41,6 +45,32 @@ func NamedSource(sourceName, path string) string {
 // DynamicURL encodes an arbitrary public HTTP(S) URL as "u/{base64url}".
 func DynamicURL(rawURL string) string {
 	return "u/" + base64.RawURLEncoding.EncodeToString([]byte(rawURL))
+}
+
+// EncryptedURL encrypts an arbitrary HTTP(S) URL with a tenant's AES-256-GCM
+// encryption key (from `media-proxy keygen`) as "e/{ciphertext}".
+func EncryptedURL(base64EncKey, rawURL string) (string, error) {
+	key, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(base64EncKey))
+	if err != nil {
+		key, err = base64.URLEncoding.DecodeString(strings.TrimSpace(base64EncKey))
+		if err != nil {
+			return "", fmt.Errorf("decode tenant encryption key: %w", err)
+		}
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(rawURL), nil)
+	return "e/" + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
 // TransformURL signs a media transformation URL. ops is comma-separated (e.g. "w=400,f=auto").

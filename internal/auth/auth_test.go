@@ -157,3 +157,56 @@ func TestAuthenticator_Verify(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthenticator_DecryptSourceURL(t *testing.T) {
+	masterNew := "master-new"
+	masterOld := "master-old"
+	salt := "media-proxy"
+	targetURL := "https://private.example.com/secret.jpg?token=abc"
+
+	encNew, err := DeriveTenantEncKey([]byte(masterNew), salt, "acme:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encOld, err := DeriveTenantEncKey([]byte(masterOld), salt, "acme:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokNew, err := EncryptURL(encNew, targetURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokOld, err := EncryptURL(encOld, targetURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewAuthenticator([]string{masterNew, masterOld}, salt, nil, false)
+	tests := []struct {
+		name      string
+		tenantKey string
+		token     string
+		wantURL   string
+		wantErr   error
+	}{
+		{name: "current master key", tenantKey: "acme:v1", token: tokNew, wantURL: targetURL},
+		{name: "rotated old master key", tenantKey: "acme:v1", token: tokOld, wantURL: targetURL},
+		{name: "wrong tenant key rejected", tenantKey: "other:v1", token: tokNew, wantErr: ErrInvalidEncryptedURL},
+		{name: "tampered ciphertext rejected", tenantKey: "acme:v1", token: tokNew[:len(tokNew)-2] + "XX", wantErr: ErrInvalidEncryptedURL},
+		{name: "invalid base64 rejected", tenantKey: "acme:v1", token: "!!!", wantErr: ErrInvalidEncryptedURL},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := a.DecryptSourceURL(tc.tenantKey, tc.token)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || got != tc.wantURL {
+				t.Fatalf("got %q err=%v, want %q", got, err, tc.wantURL)
+			}
+		})
+	}
+}

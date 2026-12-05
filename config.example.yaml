@@ -50,6 +50,14 @@ sources:
   #   type: fs
   #   allowed_tenants: ["acme"]
   #   root: "/var/lib/media-proxy/media"
+  #   fallback_image: "/etc/media-proxy/404.png"
+
+# Named watermarks referenced via `wm={name}` (ACL-checked per tenant).
+watermarks:
+  # brand:
+  #   allowed_tenants: ["acme"]
+  #   file: "/etc/media-proxy/watermark.png"
+  #   # OR source: "example_r2/branding/watermark.png"
 
 # Arbitrary dynamic public HTTP URLs accessed via /u/{b64url} or /plain/{https://...}.
 dynamic_urls:
@@ -106,9 +114,17 @@ processing:
   async_avif: true
   strip_metadata: true
   never_larger_than_original: true
+  # Optional global fallback image served on upstream 404 (max-age=60).
+  fallback_image: ""
+  fallback_on_error: false
+  # Opt-in Client Hints (Sec-CH-Width, Sec-CH-DPR) bucketing.
+  client_hints: false
+  client_hints_width_step: 100
   defaults:
     jpeg_quality: 82
     webp_quality: 80
     webp_effort: 3
     avif_quality: 75
     avif_effort: 2
+    jxl_quality: 80
+    heif_quality: 80

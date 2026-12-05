@@ -114,6 +114,12 @@ func ContentTypeForFormat(format string) string {
 		return "image/webp"
 	case "gif":
 		return "image/gif"
+	case "jxl":
+		return "image/jxl"
+	case "heif":
+		return "image/heif"
+	case "tiff":
+		return "image/tiff"
 	case "svg":
 		return "image/svg+xml"
 	default:
@@ -222,14 +228,45 @@ func loadVipsThumb(src SourceInput, w, h int, crop vips.Interesting, size vips.S
 	return vips.LoadThumbnailFromBuffer(src.Data, w, h, crop, size, ip)
 }
 
+func parseForeignKeep(keep string) vips.ForeignKeep {
+	if keep == "" {
+		return 0
+	}
+	var flags vips.ForeignKeep
+	for _, tok := range strings.Split(keep, "+") {
+		switch tok {
+		case "none":
+			flags |= vips.ForeignKeepNone
+		case "all":
+			flags |= vips.ForeignKeepAll
+		case "exif":
+			flags |= vips.ForeignKeepExif
+		case "icc":
+			flags |= vips.ForeignKeepIcc
+		case "xmp":
+			flags |= vips.ForeignKeepXmp
+		case "iptc":
+			flags |= vips.ForeignKeepIptc
+		case "copyright":
+			flags |= vips.ForeignKeepExif | vips.ForeignKeepXmp | vips.ForeignKeepIptc
+		}
+	}
+	return flags
+}
+
 func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops request.TransformOps, acceptHeader string) (*TransformResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
+	hasVisualEdits := ops.Width != 0 || ops.Height != 0 || ops.Crop != nil || ops.Pad != nil ||
+		ops.Flip != "" || ops.Pixelate > 0 || ops.Blur > 0 || ops.Sharpen > 0 ||
+		ops.Rotate != 0 || ops.Trim != nil || ops.Background != nil ||
+		ops.Brightness != 1 || ops.Contrast != 1 || ops.Saturation != 1 || ops.Hue != 0 ||
+		ops.Grayscale || len(src.WatermarkData) > 0
+
 	// Pass SVGs through raw unless explicit rasterization/transform is requested.
-	if isSVGSource(src) && !ops.FormatExplicit && ops.Width == 0 && ops.Height == 0 &&
-		ops.Blur == 0 && ops.Sharpen == 0 && ops.Rotate == 0 && ops.Trim == nil {
+	if isSVGSource(src) && !ops.FormatExplicit && !hasVisualEdits {
 		raw, err := readSourceBytes(src)
 		if err != nil {
 			return nil, err
@@ -242,10 +279,24 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		}, nil
 	}
 
+	shouldStrip := p.cfg.StripMetadata
+	if ops.Strip != nil {
+		shouldStrip = *ops.Strip
+	}
+	keepFlags := parseForeignKeep(ops.Keep)
+	keepICC := keepFlags&(vips.ForeignKeepIcc|vips.ForeignKeepAll) != 0
+
 	wantAnim := ops.Anim == nil || *ops.Anim
-	// Load header/image first with random access if we need multi-step edits, or sequential for fast path.
-	needsRandom := ops.Trim != nil || ops.Rotate != 0 || ops.FocalPoint != nil ||
-		ops.Fit == "pad" || (ops.Fit == "cover" && isDirectionalGravity(ops.Gravity))
+	canShrinkOnLoad := (ops.Width > 0 || ops.Height > 0) &&
+		ops.Crop == nil && ops.Trim == nil && ops.Rotate == 0 && ops.FocalPoint == nil &&
+		ops.Flip == "" && ops.Pixelate == 0 && ops.Pad == nil &&
+		ops.Brightness == 1 && ops.Contrast == 1 && ops.Saturation == 1 && ops.Hue == 0 && !ops.Grayscale &&
+		len(src.WatermarkData) == 0 &&
+		ops.Fit != "pad" && !(ops.Fit == "cover" && isDirectionalGravity(ops.Gravity)) &&
+		!wantAnim && ops.Blur == 0 && ops.Sharpen == 0 && ops.MaxBytes == 0
+	// Wait: wantAnim defaults to true on static JPEGs/PNGs too (only animated when pages > 1).
+	// Use !canShrinkOnLoad for AccessRandom whenever multi-step edits, SmartCrop, or max_bytes may run.
+	needsRandom := !canShrinkOnLoad || wantAnim
 
 	ip := p.buildImportParams(ops.Page, ops.DPI, wantAnim, needsRandom)
 	img, err := loadVipsImage(src, ip)
@@ -274,12 +325,9 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		inputFormat = "unknown"
 	}
 
-	// Auto-orient EXIF before calculating aspect ratio / dimensions / crops.
 	_ = img.AutoRotate()
 
-	// Normalize color space to sRGB before stripping metadata so Display-P3 / CMYK
-	// images retain accurate colors.
-	if p.cfg.StripMetadata {
+	if shouldStrip && !keepICC {
 		if img.HasICCProfile() {
 			_ = img.TransformICCProfile("srgb")
 		} else if img.Interpretation() == vips.InterpretationCMYK {
@@ -306,7 +354,14 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		}
 	}
 
-	// Explicit rotation after EXIF auto-rotate.
+	// Pre-resize explicit crop.
+	if ops.Crop != nil {
+		if err := applyPreCrop(img, ops.Crop, ops.CropGravity); err != nil {
+			return nil, fmt.Errorf("crop: %w", err)
+		}
+	}
+
+	// Explicit rotation after EXIF auto-rotate and crop.
 	if ops.Rotate != 0 {
 		switch ops.Rotate {
 		case 90:
@@ -321,16 +376,20 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 	curW, curH := img.Width(), img.Height()
 	reqW, reqH := ops.EffectiveDimensions()
 
-	// Compute target dimensions and guard output pixels.
 	if reqW > 0 || reqH > 0 {
 		targetW, targetH := resolveTargetDims(curW, curH, reqW, reqH, ops.Fit)
 		if err := p.checkOutputPixels(targetW, targetH); err != nil {
 			return nil, err
 		}
 
-		// Use shrink-on-load fast path when there are no pre-resize pixel edits.
-		canShrinkOnLoad := !needsRandom && !animated && ops.Blur == 0 && ops.Sharpen == 0
-		if canShrinkOnLoad && ops.Fit != "pad" {
+		canShrinkOnLoad := !animated &&
+			ops.Crop == nil && ops.Trim == nil && ops.Rotate == 0 && ops.FocalPoint == nil &&
+			ops.Flip == "" && ops.Pixelate == 0 && ops.Pad == nil &&
+			ops.Brightness == 1 && ops.Contrast == 1 && ops.Saturation == 1 && ops.Hue == 0 && !ops.Grayscale &&
+			len(src.WatermarkData) == 0 &&
+			ops.Fit != "pad" && !(ops.Fit == "cover" && isDirectionalGravity(ops.Gravity)) &&
+			ops.Blur == 0 && ops.Sharpen == 0 && ops.MaxBytes == 0
+		if canShrinkOnLoad {
 			crop := mapInteresting(ops.Gravity)
 			size := vips.SizeBoth
 			switch ops.Fit {
@@ -355,7 +414,7 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 			if err != nil {
 				return nil, fmt.Errorf("thumbnail resize: %w", err)
 			}
-			if p.cfg.StripMetadata {
+			if shouldStrip && !keepICC {
 				if img.HasICCProfile() {
 					_ = img.TransformICCProfile("srgb")
 				} else if img.Interpretation() == vips.InterpretationCMYK {
@@ -373,6 +432,57 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		}
 	}
 
+	// Flip / mirror.
+	switch ops.Flip {
+	case "h":
+		if err := img.Flip(vips.DirectionHorizontal); err != nil {
+			return nil, fmt.Errorf("flip h: %w", err)
+		}
+	case "v":
+		if err := img.Flip(vips.DirectionVertical); err != nil {
+			return nil, fmt.Errorf("flip v: %w", err)
+		}
+	case "hv":
+		if err := img.Flip(vips.DirectionHorizontal); err != nil {
+			return nil, fmt.Errorf("flip h: %w", err)
+		}
+		if err := img.Flip(vips.DirectionVertical); err != nil {
+			return nil, fmt.Errorf("flip v: %w", err)
+		}
+	}
+
+	// Pixelate.
+	if ops.Pixelate >= 2 {
+		pw, ph := img.Width(), img.Height()
+		dw := max(1, pw/ops.Pixelate)
+		dh := max(1, ph/ops.Pixelate)
+		if dw < pw || dh < ph {
+			if err := img.ResizeWithVScale(float64(dw)/float64(pw), float64(dh)/float64(ph), vips.KernelLinear); err != nil {
+				return nil, fmt.Errorf("pixelate shrink: %w", err)
+			}
+			if err := img.ResizeWithVScale(float64(pw)/float64(img.Width()), float64(ph)/float64(img.Height()), vips.KernelNearest); err != nil {
+				return nil, fmt.Errorf("pixelate expand: %w", err)
+			}
+		}
+	}
+
+	// Color & tone adjustments.
+	if ops.Brightness != 1 || ops.Saturation != 1 || ops.Hue != 0 {
+		if err := img.ModulateHSV(ops.Brightness, ops.Saturation, ops.Hue); err != nil {
+			return nil, fmt.Errorf("modulate: %w", err)
+		}
+	}
+	if ops.Contrast != 1 {
+		if err := applyContrast(img, ops.Contrast); err != nil {
+			return nil, fmt.Errorf("contrast: %w", err)
+		}
+	}
+	if ops.Grayscale {
+		if err := img.ToColorSpace(vips.InterpretationBW); err != nil {
+			return nil, fmt.Errorf("grayscale: %w", err)
+		}
+	}
+
 	if ops.Blur > 0 {
 		if err := img.GaussianBlur(ops.Blur); err != nil {
 			return nil, fmt.Errorf("blur: %w", err)
@@ -381,6 +491,32 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 	if ops.Sharpen > 0 {
 		if err := img.Sharpen(ops.Sharpen, 2, 1); err != nil {
 			return nil, fmt.Errorf("sharpen: %w", err)
+		}
+	}
+
+	// Explicit asymmetric padding (top, right, bottom, left).
+	if ops.Pad != nil {
+		pw, ph := img.Width(), img.Height()
+		newW := pw + ops.Pad.Left + ops.Pad.Right
+		newH := ph + ops.Pad.Top + ops.Pad.Bottom
+		if err := p.checkOutputPixels(newW, newH); err != nil {
+			return nil, err
+		}
+		bg := vips.ColorRGBA{R: 0, G: 0, B: 0, A: 0}
+		if ops.Background != nil {
+			bg = vips.ColorRGBA{R: ops.Background.R, G: ops.Background.G, B: ops.Background.B, A: ops.Background.A}
+		} else if targetFormat == "jpeg" {
+			bg = vips.ColorRGBA{R: 255, G: 255, B: 255, A: 255}
+		}
+		if err := img.EmbedBackgroundRGBA(ops.Pad.Left, ops.Pad.Top, newW, newH, &bg); err != nil {
+			return nil, fmt.Errorf("pad: %w", err)
+		}
+	}
+
+	// Watermark compositing.
+	if len(src.WatermarkData) > 0 {
+		if err := applyWatermark(img, src.WatermarkData, ops); err != nil {
+			return nil, fmt.Errorf("watermark: %w", err)
 		}
 	}
 
@@ -396,14 +532,12 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 	}
 
 	outW, outH := img.Width(), img.Height()
-	outBytes, err := p.export(img, targetFormat, ops.Quality)
+	outBytes, err := p.exportWithBudget(img, targetFormat, ops, shouldStrip, keepFlags)
 	if err != nil {
 		return nil, err
 	}
 
-	// Never-larger-than-original guard for pure re-encodes.
-	noVisualEdits := reqW == 0 && reqH == 0 && ops.Blur == 0 && ops.Sharpen == 0 &&
-		ops.Rotate == 0 && ops.Trim == nil && ops.Background == nil && ops.Page == 0
+	noVisualEdits := !hasVisualEdits && ops.Page == 0 && ops.MaxBytes == 0
 	if p.cfg.NeverLargerThanOriginal && noVisualEdits && !animated {
 		if targetFormat == inputFormat || !ops.FormatExplicit {
 			if origBytes, readErr := readSourceBytes(src); readErr == nil && len(origBytes) > 0 && len(outBytes) >= len(origBytes) {
@@ -426,6 +560,140 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		OutputWidth:  outW,
 		OutputHeight: outH,
 	}, nil
+}
+
+func applyPreCrop(img *vips.ImageRef, cr *request.CropRect, gravity string) error {
+	sw, sh := img.Width(), img.Height()
+	var cw, ch, left, top int
+	if cr.Normalized {
+		cw = clampInt(int(math.Round(cr.Width*float64(sw))), 1, sw)
+		ch = clampInt(int(math.Round(cr.Height*float64(sh))), 1, sh)
+		if cr.HasOffset {
+			left = clampInt(int(math.Round(cr.X*float64(sw))), 0, max(0, sw-cw))
+			top = clampInt(int(math.Round(cr.Y*float64(sh))), 0, max(0, sh-ch))
+		}
+	} else {
+		cw = clampInt(int(math.Round(cr.Width)), 1, sw)
+		ch = clampInt(int(math.Round(cr.Height)), 1, sh)
+		if cr.HasOffset {
+			left = clampInt(int(math.Round(cr.X)), 0, max(0, sw-cw))
+			top = clampInt(int(math.Round(cr.Y)), 0, max(0, sh-ch))
+		}
+	}
+	if !cr.HasOffset {
+		if gravity == "smart" || gravity == "entropy" {
+			return img.SmartCrop(cw, ch, mapInteresting(gravity))
+		}
+		left, top = computeCropOffset(sw, sh, cw, ch, gravity, nil)
+	}
+	return img.ExtractArea(left, top, cw, ch)
+}
+
+func applyContrast(img *vips.ImageRef, c float64) error {
+	off := 128.0 * (1.0 - c)
+	bands := img.Bands()
+	if img.HasAlpha() && bands > 1 {
+		a := make([]float64, bands)
+		b := make([]float64, bands)
+		for i := range bands - 1 {
+			a[i] = c
+			b[i] = off
+		}
+		a[bands-1] = 1
+		b[bands-1] = 0
+		return img.Linear(a, b)
+	}
+	return img.Linear1(c, off)
+}
+
+func applyWatermark(img *vips.ImageRef, wmBytes []byte, ops request.TransformOps) error {
+	ip := vips.NewImportParams()
+	ip.Access.Set(vips.AccessRandom)
+	wm, err := vips.LoadImageFromBuffer(wmBytes, ip)
+	if err != nil {
+		return err
+	}
+	defer wm.Close()
+
+	_ = wm.AutoRotate()
+	if wm.ColorSpace() != vips.InterpretationSRGB {
+		_ = wm.ToColorSpace(vips.InterpretationSRGB)
+	}
+	if !wm.HasAlpha() {
+		if err := wm.AddAlpha(); err != nil {
+			return err
+		}
+	}
+
+	outW, outH := img.Width(), img.Height()
+	if ops.WatermarkScale > 0 {
+		targetW := max(1, int(math.Round(float64(outW)*ops.WatermarkScale)))
+		scale := float64(targetW) / float64(max(1, wm.Width()))
+		if err := wm.Resize(scale, vips.KernelLanczos3); err != nil {
+			return err
+		}
+	} else if wm.Width() > outW || wm.Height() > outH {
+		scale := min(float64(outW)/float64(wm.Width()), float64(outH)/float64(wm.Height()))
+		if err := wm.Resize(scale, vips.KernelLanczos3); err != nil {
+			return err
+		}
+	}
+
+	if ops.WatermarkOpacity < 1.0 {
+		bands := wm.Bands()
+		if bands >= 4 {
+			if err := wm.Linear([]float64{1, 1, 1, ops.WatermarkOpacity}, []float64{0, 0, 0, 0}); err != nil {
+				return err
+			}
+		} else if bands == 2 {
+			if err := wm.Linear([]float64{1, ops.WatermarkOpacity}, []float64{0, 0}); err != nil {
+				return err
+			}
+		}
+	}
+
+	wmW, wmH := max(1, wm.Width()), max(1, wm.Height())
+	if ops.WatermarkPos == "tile" {
+		across := max(1, (outW+wmW-1)/wmW)
+		down := max(1, (outH+wmH-1)/wmH)
+		if err := wm.Replicate(across, down); err != nil {
+			return err
+		}
+		if err := wm.ExtractArea(0, 0, outW, outH); err != nil {
+			return err
+		}
+		return img.Composite(wm, vips.BlendModeOver, 0, 0)
+	}
+
+	x, y := computeWatermarkOffset(outW, outH, wmW, wmH, ops.WatermarkPos, ops.WatermarkPad)
+	return img.Composite(wm, vips.BlendModeOver, x, y)
+}
+
+func computeWatermarkOffset(cw, ch, ww, wh int, pos string, pad int) (int, int) {
+	maxX := max(0, cw-ww)
+	maxY := max(0, ch-wh)
+	switch pos {
+	case "center":
+		return maxX / 2, maxY / 2
+	case "top":
+		return maxX / 2, min(pad, maxY)
+	case "bottom":
+		return maxX / 2, max(0, maxY-pad)
+	case "left":
+		return min(pad, maxX), maxY / 2
+	case "right":
+		return max(0, maxX-pad), maxY / 2
+	case "tl":
+		return min(pad, maxX), min(pad, maxY)
+	case "tr":
+		return max(0, maxX-pad), min(pad, maxY)
+	case "bl":
+		return min(pad, maxX), max(0, maxY-pad)
+	case "br":
+		fallthrough
+	default:
+		return max(0, maxX-pad), max(0, maxY-pad)
+	}
 }
 
 func isFormatAcceptable(acceptHeader, format string) bool {
@@ -474,6 +742,9 @@ func applyInMemoryResize(img *vips.ImageRef, curW, curH, targetW, targetH int, o
 		}
 		cropW := min(targetW, sw)
 		cropH := min(targetH, sh)
+		if ops.FocalPoint == nil && (ops.Gravity == "smart" || ops.Gravity == "entropy") {
+			return img.SmartCrop(cropW, cropH, mapInteresting(ops.Gravity))
+		}
 		left, top := computeCropOffset(sw, sh, cropW, cropH, ops.Gravity, ops.FocalPoint)
 		return img.ExtractArea(left, top, cropW, cropH)
 
@@ -485,8 +756,7 @@ func applyInMemoryResize(img *vips.ImageRef, curW, curH, targetW, targetH int, o
 			}
 		}
 		sw, sh := img.Width(), img.Height()
-		left := max(0, (targetW-sw)/2)
-		top := max(0, (targetH-sh)/2)
+		left, top := computePadOffset(targetW, targetH, sw, sh, ops.Gravity)
 		bg := vips.ColorRGBA{R: 0, G: 0, B: 0, A: 0}
 		if ops.Background != nil {
 			bg = vips.ColorRGBA{R: ops.Background.R, G: ops.Background.G, B: ops.Background.B, A: ops.Background.A}
@@ -504,6 +774,31 @@ func applyInMemoryResize(img *vips.ImageRef, curW, curH, targetW, targetH int, o
 
 	default:
 		return fmt.Errorf("unsupported fit %q", ops.Fit)
+	}
+}
+
+func computePadOffset(tw, th, sw, sh int, gravity string) (int, int) {
+	maxL := max(0, tw-sw)
+	maxT := max(0, th-sh)
+	switch gravity {
+	case "top":
+		return maxL / 2, 0
+	case "bottom":
+		return maxL / 2, maxT
+	case "left":
+		return 0, maxT / 2
+	case "right":
+		return maxL, maxT / 2
+	case "tl":
+		return 0, 0
+	case "tr":
+		return maxL, 0
+	case "bl":
+		return 0, maxT
+	case "br":
+		return maxL, maxT
+	default:
+		return maxL / 2, maxT / 2
 	}
 }
 
@@ -570,36 +865,137 @@ func mapInteresting(g string) vips.Interesting {
 	}
 }
 
-func (p *VipsProcessor) export(img *vips.ImageRef, format string, quality int) ([]byte, error) {
+func (p *VipsProcessor) exportWithBudget(img *vips.ImageRef, format string, ops request.TransformOps, strip bool, keep vips.ForeignKeep) ([]byte, error) {
+	startQ := p.defaultQuality(format, ops.Quality)
+	out, err := p.export(img, format, startQ, ops, strip, keep)
+	if err != nil || ops.MaxBytes <= 0 || len(out) <= ops.MaxBytes || !formatSupportsQuality(format) {
+		return out, err
+	}
+
+	// Binary search quality in [10, startQ-1] (up to 5 passes) to satisfy max_bytes.
+	lo, hi := 10, max(10, startQ-1)
+	best := out
+	for range 5 {
+		if lo > hi {
+			break
+		}
+		mid := (lo + hi) / 2
+		cand, cerr := p.export(img, format, mid, ops, strip, keep)
+		if cerr != nil {
+			break
+		}
+		if len(cand) <= ops.MaxBytes {
+			best = cand
+			lo = mid + 1
+		} else {
+			if len(cand) < len(best) {
+				best = cand
+			}
+			hi = mid - 1
+		}
+	}
+	return best, nil
+}
+
+func formatSupportsQuality(format string) bool {
+	switch format {
+	case "jpeg", "webp", "avif", "jxl", "heif":
+		return true
+	}
+	return false
+}
+
+func (p *VipsProcessor) defaultQuality(format string, override int) int {
+	switch format {
+	case "jpeg":
+		return firstPositive(override, p.cfg.Defaults.JpegQuality, 82)
+	case "webp":
+		return firstPositive(override, p.cfg.Defaults.WebpQuality, 80)
+	case "avif":
+		return firstPositive(override, p.cfg.Defaults.AvifQuality, 75)
+	case "jxl":
+		return firstPositive(override, p.cfg.Defaults.JxlQuality, 80)
+	case "heif":
+		return firstPositive(override, p.cfg.Defaults.HeifQuality, 80)
+	default:
+		return override
+	}
+}
+
+func (p *VipsProcessor) export(img *vips.ImageRef, format string, quality int, ops request.TransformOps, strip bool, keep vips.ForeignKeep) ([]byte, error) {
+	lossless := ops.Lossless != nil && *ops.Lossless
 	switch format {
 	case "jpeg":
 		ep := vips.NewJpegExportParams()
-		ep.StripMetadata = p.cfg.StripMetadata
-		ep.Quality = firstPositive(quality, p.cfg.Defaults.JpegQuality, 82)
+		ep.StripMetadata = strip
+		ep.Keep = keep
+		ep.Quality = quality
+		if ops.Progressive != nil {
+			ep.Interlace = *ops.Progressive
+		}
 		b, _, err := img.ExportJpeg(ep)
 		return b, err
 	case "png":
 		ep := vips.NewPngExportParams()
-		ep.StripMetadata = p.cfg.StripMetadata
+		ep.StripMetadata = strip
+		ep.Keep = keep
+		if ops.PngPalette != nil && *ops.PngPalette {
+			ep.Palette = true
+			if quality > 0 {
+				ep.Quality = quality
+			}
+		}
 		b, _, err := img.ExportPng(ep)
 		return b, err
 	case "webp":
 		ep := vips.NewWebpExportParams()
-		ep.StripMetadata = p.cfg.StripMetadata
-		ep.Quality = firstPositive(quality, p.cfg.Defaults.WebpQuality, 80)
+		ep.StripMetadata = strip
+		ep.Quality = quality
+		ep.Lossless = lossless
 		ep.ReductionEffort = clampInt(p.cfg.Defaults.WebpEffort, 0, 6)
 		b, _, err := img.ExportWebp(ep)
 		return b, err
 	case "avif":
 		ep := vips.NewAvifExportParams()
-		ep.StripMetadata = p.cfg.StripMetadata
-		ep.Quality = firstPositive(quality, p.cfg.Defaults.AvifQuality, 75)
+		ep.StripMetadata = strip
+		ep.Keep = keep
+		ep.Quality = quality
+		ep.Lossless = lossless
 		ep.Effort = clampInt(p.cfg.Defaults.AvifEffort, 0, 9)
 		b, _, err := img.ExportAvif(ep)
 		return b, err
+	case "jxl":
+		ep := vips.NewJxlExportParams()
+		ep.Keep = keep
+		if keep == 0 && strip {
+			ep.Keep = vips.ForeignKeepNone
+		}
+		ep.Quality = quality
+		ep.Lossless = lossless
+		b, _, err := img.ExportJxl(ep)
+		return b, err
+	case "heif":
+		ep := vips.NewHeifExportParams()
+		ep.Keep = keep
+		if keep == 0 && strip {
+			ep.Keep = vips.ForeignKeepNone
+		}
+		ep.Quality = quality
+		ep.Lossless = lossless
+		b, _, err := img.ExportHeif(ep)
+		return b, err
+	case "tiff":
+		ep := vips.NewTiffExportParams()
+		ep.StripMetadata = strip
+		ep.Keep = keep
+		if quality > 0 {
+			ep.Quality = quality
+		}
+		b, _, err := img.ExportTiff(ep)
+		return b, err
 	case "gif":
 		ep := vips.NewGifExportParams()
-		ep.StripMetadata = p.cfg.StripMetadata
+		ep.StripMetadata = strip
 		b, _, err := img.ExportGIF(ep)
 		return b, err
 	default:
@@ -682,7 +1078,6 @@ func (p *VipsProcessor) Metadata(ctx context.Context, src SourceInput, ops reque
 				thumbW = max(1, 32*w/h)
 			}
 		}
-		// Resize the already-loaded image once rather than reopening the source multiple times.
 		scale := min(float64(thumbW)/float64(max(1, w)), float64(thumbH)/float64(max(1, h)))
 		if scale < 1 {
 			if err := img.Resize(scale, vips.KernelLinear); err != nil {

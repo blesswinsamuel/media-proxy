@@ -23,8 +23,9 @@ const (
 type SourceKind string
 
 const (
-	SourceNamed      SourceKind = "named"
-	SourceDynamicURL SourceKind = "dynamic_url"
+	SourceNamed        SourceKind = "named"
+	SourceDynamicURL   SourceKind = "dynamic_url"
+	SourceEncryptedURL SourceKind = "encrypted_url"
 )
 
 type SourceRef struct {
@@ -33,6 +34,7 @@ type SourceRef struct {
 	Path       string // for SourceNamed
 	URL        string // for SourceDynamicURL
 	Host       string // for SourceDynamicURL
+	Encrypted  string // for SourceEncryptedURL
 }
 
 type ParsedRequest struct {
@@ -137,8 +139,28 @@ func Parse(r *http.Request) (*ParsedRequest, error) {
 	return pr, nil
 }
 
+func splitEncodedAndExt(tail string) (b64 string, extFormat string, err error) {
+	b64 = tail
+	if dotIdx := strings.IndexByte(tail, '.'); dotIdx >= 0 {
+		b64 = tail[:dotIdx]
+		ext := strings.ToLower(tail[dotIdx+1:])
+		switch ext {
+		case "jpg", "jpeg":
+			extFormat = "jpeg"
+		case "png", "webp", "avif", "gif", "jxl":
+			extFormat = ext
+		case "heif", "heic":
+			extFormat = "heif"
+		case "tif", "tiff":
+			extFormat = "tiff"
+		default:
+			return "", "", fmt.Errorf("%w: unsupported format extension .%s", ErrBadRequest, ext)
+		}
+	}
+	return b64, extFormat, nil
+}
+
 func parseSource(part string) (SourceRef, string, error) {
-	// Strip query string temporarily when checking prefix; re-attach only for plain/.
 	pathOnly, rawQuery, hasQuery := strings.Cut(part, "?")
 	prefix, tail, ok := strings.Cut(pathOnly, "/")
 	if !ok || tail == "" {
@@ -169,23 +191,9 @@ func parseSource(part string) (SourceRef, string, error) {
 		}, "", nil
 
 	case "u":
-		if hasQuery {
-			// Base64url encoding doesn't use query strings on the proxy itself; ignore/reject?
-			// Allow ignoring trailing proxy query? No, reject unexpected query or keep clean.
-		}
-		b64 := tail
-		extFormat := ""
-		if dotIdx := strings.IndexByte(tail, '.'); dotIdx >= 0 {
-			b64 = tail[:dotIdx]
-			ext := strings.ToLower(tail[dotIdx+1:])
-			switch ext {
-			case "jpg", "jpeg":
-				extFormat = "jpeg"
-			case "png", "webp", "avif", "gif":
-				extFormat = ext
-			default:
-				return SourceRef{}, "", fmt.Errorf("%w: unsupported format extension .%s", ErrBadRequest, ext)
-			}
+		b64, extFormat, err := splitEncodedAndExt(tail)
+		if err != nil {
+			return SourceRef{}, "", err
 		}
 		decoded, err := base64.RawURLEncoding.DecodeString(b64)
 		if err != nil {
@@ -194,8 +202,7 @@ func parseSource(part string) (SourceRef, string, error) {
 				return SourceRef{}, "", fmt.Errorf("%w: invalid base64url source", ErrBadRequest)
 			}
 		}
-		rawURL := string(decoded)
-		u, err := validateHTTPURL(rawURL)
+		u, err := ValidateHTTPURL(string(decoded))
 		if err != nil {
 			return SourceRef{}, "", err
 		}
@@ -205,18 +212,30 @@ func parseSource(part string) (SourceRef, string, error) {
 			Host: strings.ToLower(u.Hostname()),
 		}, extFormat, nil
 
+	case "e":
+		b64, extFormat, err := splitEncodedAndExt(tail)
+		if err != nil {
+			return SourceRef{}, "", err
+		}
+		if b64 == "" {
+			return SourceRef{}, "", fmt.Errorf("%w: empty encrypted source", ErrBadRequest)
+		}
+		return SourceRef{
+			Kind:      SourceEncryptedURL,
+			Encrypted: b64,
+		}, extFormat, nil
+
 	case "plain":
 		rawURL := tail
 		if hasQuery {
 			rawURL += "?" + rawQuery
 		}
-		// Reverse proxies or browsers may collapse https:// into https:/ in URL paths.
 		if strings.HasPrefix(rawURL, "https:/") && !strings.HasPrefix(rawURL, "https://") {
 			rawURL = "https://" + strings.TrimPrefix(rawURL, "https:/")
 		} else if strings.HasPrefix(rawURL, "http:/") && !strings.HasPrefix(rawURL, "http://") {
 			rawURL = "http://" + strings.TrimPrefix(rawURL, "http:/")
 		}
-		u, err := validateHTTPURL(rawURL)
+		u, err := ValidateHTTPURL(rawURL)
 		if err != nil {
 			return SourceRef{}, "", err
 		}
@@ -227,11 +246,11 @@ func parseSource(part string) (SourceRef, string, error) {
 		}, "", nil
 
 	default:
-		return SourceRef{}, "", fmt.Errorf("%w: unknown source prefix %q (expected s, u, or plain)", ErrBadRequest, prefix)
+		return SourceRef{}, "", fmt.Errorf("%w: unknown source prefix %q (expected s, u, e, or plain)", ErrBadRequest, prefix)
 	}
 }
 
-func validateHTTPURL(raw string) (*url.URL, error) {
+func ValidateHTTPURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid source URL: %v", ErrBadRequest, err)
@@ -272,6 +291,9 @@ func (p *ParsedRequest) SourceCacheIdentity(stripPresign bool) string {
 func (s SourceRef) CacheIdentity(stripPresign bool) string {
 	if s.Kind == SourceNamed {
 		return "s:" + s.SourceName + "/" + s.Path
+	}
+	if s.Kind == SourceEncryptedURL {
+		return "e:" + s.Encrypted
 	}
 	u, err := url.Parse(s.URL)
 	if err != nil {

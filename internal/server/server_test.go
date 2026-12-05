@@ -68,16 +68,31 @@ func TestServer_RoutesAndAdmin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fsDir, "local.png"), imgBytes, 0644); err != nil {
 		t.Fatal(err)
 	}
+	wmFile := filepath.Join(t.TempDir(), "wm.png")
+	if err := os.WriteFile(wmFile, makePNGBytes(30, 15, color.RGBA{R: 255, G: 255, B: 255, A: 200}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fbFile := filepath.Join(t.TempDir(), "fallback.png")
+	if err := os.WriteFile(fbFile, makePNGBytes(60, 60, color.RGBA{R: 80, G: 80, B: 80, A: 255}), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	master := "test-master-secret"
 	cfg := config.DefaultConfig()
 	cfg.Server.AdminToken = "adm-secret"
 	cfg.Auth.MasterSecrets = []string{master}
 	cfg.DynamicURLs.AllowPrivateIPs = true
+	cfg.Processing.ClientHints = true
+	cfg.Processing.ClientHintsWidthStep = 100
+	cfg.Processing.FallbackImage = fbFile
 	cfg.Cache.L1.Dir = t.TempDir()
 	cfg.Cache.Revalidation.TTL = config.Duration{Duration: time.Hour}
 	cfg.Sources = map[string]config.SourceConfig{
-		"priv_fs": {Type: "fs", AllowedTenants: []string{"acme"}, Root: fsDir},
+		"priv_fs":   {Type: "fs", AllowedTenants: []string{"acme"}, Root: fsDir},
+		"shared_fs": {Type: "fs", AllowedTenants: []string{"*"}, Root: fsDir},
+	}
+	cfg.Watermarks = map[string]config.WatermarkConfig{
+		"brand": {AllowedTenants: []string{"acme"}, File: wmFile},
 	}
 
 	l1Orig, err := cache.NewFsCache(filepath.Join(cfg.Cache.L1.Dir, "orig"), cache.FsCacheOptions{})
@@ -107,7 +122,16 @@ func TestServer_RoutesAndAdmin(t *testing.T) {
 	defer admin.Close()
 
 	b64Dyn := base64.RawURLEncoding.EncodeToString([]byte(upstream.URL + "/cat.png"))
+	encKeyAcme, _ := auth.DeriveTenantEncKey([]byte(master), cfg.Auth.Salt, "acme:v1")
+	encToken, _ := auth.EncryptURL(encKeyAcme, upstream.URL+"/cat.png")
 	pTransform := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=100,f=webp/s/priv_fs/local.png")
+	pDownload := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=100,f=webp,dl=true,fn=pic.webp/s/priv_fs/local.png")
+	pEncrypted := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=80,f=webp/e/"+encToken)
+	pEncryptedWrongTenant := signURL(t, master, cfg.Auth.Salt, "other:v1", "w=80,f=webp/e/"+encToken)
+	pWatermarkOK := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=120,wm=brand,f=webp/s/shared_fs/local.png")
+	pWatermarkDenied := signURL(t, master, cfg.Auth.Salt, "other:v1", "w=120,wm=brand,f=webp/s/shared_fs/local.png")
+	pClientHints := signURL(t, master, cfg.Auth.Salt, "acme:v1", "f=webp/s/priv_fs/local.png")
+	pFallback := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=50,f=png/s/priv_fs/does-not-exist.png")
 	pForbidden := signURL(t, master, cfg.Auth.Salt, "other:v1", "w=100,f=webp/s/priv_fs/local.png")
 	pMeta := signURL(t, master, cfg.Auth.Salt, "acme:v1", "meta/thumbhash,palette/u/"+b64Dyn)
 	pRaw := signURL(t, master, cfg.Auth.Salt, "acme:v1", "raw/s/priv_fs/local.png")
@@ -118,17 +142,54 @@ func TestServer_RoutesAndAdmin(t *testing.T) {
 		headers    http.Header
 		wantStatus int
 		wantXCache string
-		checkBody  func(t *testing.T, body []byte)
+		checkResp  func(t *testing.T, h http.Header, body []byte)
 	}{
 		{name: "transform miss", path: pTransform, wantStatus: http.StatusOK, wantXCache: "MISS"},
 		{name: "transform l1 hit", path: pTransform, wantStatus: http.StatusOK, wantXCache: "L1_HIT"},
+		{
+			name:       "download shares cache and sets content-disposition",
+			path:       pDownload,
+			wantStatus: http.StatusOK,
+			wantXCache: "L1_HIT",
+			checkResp: func(t *testing.T, h http.Header, _ []byte) {
+				if cd := h.Get("Content-Disposition"); cd == "" || !bytes.Contains([]byte(cd), []byte(`attachment; filename="pic.webp"`)) {
+					t.Fatalf("unexpected Content-Disposition: %q", cd)
+				}
+			},
+		},
+		{name: "encrypted source url succeeds", path: pEncrypted, wantStatus: http.StatusOK, wantXCache: "MISS"},
+		{name: "encrypted source url wrong tenant fails", path: pEncryptedWrongTenant, wantStatus: http.StatusForbidden},
+		{name: "watermark allowed tenant succeeds", path: pWatermarkOK, wantStatus: http.StatusOK},
+		{name: "watermark unauthorized tenant blocked", path: pWatermarkDenied, wantStatus: http.StatusForbidden},
+		{
+			name:       "client hints buckets width and sets vary",
+			path:       pClientHints,
+			headers:    http.Header{"Sec-CH-Width": []string{"145"}, "Sec-CH-DPR": []string{"1.5"}},
+			wantStatus: http.StatusOK,
+			checkResp: func(t *testing.T, h http.Header, body []byte) {
+				if h.Get("Accept-CH") == "" || len(body) == 0 {
+					t.Fatalf("expected Accept-CH and body, got headers=%v", h)
+				}
+			},
+		},
+		{
+			name:       "fallback image served on 404 with short max-age",
+			path:       pFallback,
+			wantStatus: http.StatusOK,
+			wantXCache: "FALLBACK",
+			checkResp: func(t *testing.T, h http.Header, _ []byte) {
+				if h.Get("X-Fallback") != "true" || h.Get("Cache-Control") != "public, max-age=60" {
+					t.Fatalf("unexpected fallback headers: X-Fallback=%q CC=%q", h.Get("X-Fallback"), h.Get("Cache-Control"))
+				}
+			},
+		},
 		{name: "tenant acl forbidden", path: pForbidden, wantStatus: http.StatusForbidden},
 		{
 			name:       "dynamic meta miss",
 			path:       pMeta,
 			wantStatus: http.StatusOK,
 			wantXCache: "MISS",
-			checkBody: func(t *testing.T, body []byte) {
+			checkResp: func(t *testing.T, _ http.Header, body []byte) {
 				var meta processor.MetadataResult
 				if err := json.Unmarshal(body, &meta); err != nil {
 					t.Fatal(err)
@@ -144,7 +205,7 @@ func TestServer_RoutesAndAdmin(t *testing.T) {
 			path:       pRaw,
 			headers:    http.Header{"Range": []string{"bytes=0-15"}},
 			wantStatus: http.StatusPartialContent,
-			checkBody: func(t *testing.T, body []byte) {
+			checkResp: func(t *testing.T, _ http.Header, body []byte) {
 				if len(body) != 16 {
 					t.Fatalf("expected 16 bytes, got %d", len(body))
 				}
@@ -172,8 +233,8 @@ func TestServer_RoutesAndAdmin(t *testing.T) {
 			if tc.wantXCache != "" && resp.Header.Get("X-Cache") != tc.wantXCache {
 				t.Fatalf("X-Cache=%q, want %q", resp.Header.Get("X-Cache"), tc.wantXCache)
 			}
-			if tc.checkBody != nil {
-				tc.checkBody(t, body)
+			if tc.checkResp != nil {
+				tc.checkResp(t, resp.Header, body)
 			}
 		})
 	}

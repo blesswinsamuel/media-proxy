@@ -53,7 +53,7 @@ func printUsage() {
 Usage:
   media-proxy [serve] --config config.yaml
   media-proxy keygen --config config.yaml --tenant <name> [--version v1]
-  media-proxy sign --secret <tenant_secret> --tenant-key <acme:v1> --ops <w=400,f=auto> --source <s/src/path | https://...>`)
+  media-proxy sign --secret <tenant_secret> --tenant-key <acme:v1> --ops <w=400,f=auto> --source <s/src/path | https://...> [--enc-key <enc_key>]`)
 }
 
 func defaultConfigPath() string {
@@ -203,17 +203,24 @@ func runKeygen(args []string) {
 		fmt.Fprintf(os.Stderr, "failed to derive secret: %v\n", err)
 		os.Exit(1)
 	}
+	encKey, err := auth.DeriveTenantEncKey([]byte(masterSecret), salt, tenantKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to derive encryption key: %v\n", err)
+		os.Exit(1)
+	}
 
 	fmt.Printf("Tenant Key:     %s\n", tenantKey)
 	fmt.Printf("Signing Secret: %s\n", auth.FormatSecret(secret))
+	fmt.Printf("Encryption Key: %s\n", auth.FormatSecret(encKey))
 }
 
 func runSign(args []string) {
 	fs := flag.NewFlagSet("sign", flag.ExitOnError)
 	secretStr := fs.String("secret", "", "base64url tenant signing secret (from keygen)")
+	encKeyStr := fs.String("enc-key", "", "optional base64url tenant encryption key to encrypt http(s):// sources as /e/...")
 	tenantKey := fs.String("tenant-key", "", "tenant key, e.g. acme:v1")
 	ops := fs.String("ops", "w=400,f=auto", "transform directives, raw, or meta/<ops>")
-	source := fs.String("source", "", "source path (s/src/path) or http(s):// URL (auto-encoded to u/<b64>)")
+	source := fs.String("source", "", "source path (s/src/path) or http(s):// URL (auto-encoded to u/<b64> or e/<b64>)")
 	_ = fs.Parse(args)
 
 	if *secretStr == "" || *tenantKey == "" || *source == "" {
@@ -228,7 +235,21 @@ func runSign(args []string) {
 
 	srcPart := strings.TrimPrefix(*source, "/")
 	if strings.HasPrefix(srcPart, "http://") || strings.HasPrefix(srcPart, "https://") {
-		srcPart = "u/" + base64.RawURLEncoding.EncodeToString([]byte(srcPart))
+		if *encKeyStr != "" {
+			encKey, err := auth.DecodeSecret(*encKeyStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --enc-key: %v\n", err)
+				os.Exit(1)
+			}
+			ct, err := auth.EncryptURL(encKey, srcPart)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "failed to encrypt URL: %v\n", err)
+				os.Exit(1)
+			}
+			srcPart = "e/" + ct
+		} else {
+			srcPart = "u/" + base64.RawURLEncoding.EncodeToString([]byte(srcPart))
+		}
 	}
 	rest := strings.Trim(*ops, "/") + "/" + srcPart
 	sig := auth.Sign(secret, *tenantKey, rest)

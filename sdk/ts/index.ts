@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createCipheriv, createHmac, randomBytes } from "node:crypto";
 
 export interface MediaProxyConfig {
   baseUrl: string;
@@ -7,15 +7,44 @@ export interface MediaProxyConfig {
   secret: string;
 }
 
+export type Gravity =
+  | "center"
+  | "smart"
+  | "entropy"
+  | "top"
+  | "bottom"
+  | "left"
+  | "right"
+  | "tl"
+  | "tr"
+  | "bl"
+  | "br";
+
 export interface TransformOptions {
   w?: number;
   h?: number;
   dpr?: number;
   fit?: "scale-down" | "contain" | "cover" | "fill" | "pad";
-  g?: "center" | "smart" | "entropy" | "top" | "bottom" | "left" | "right" | "tl" | "tr" | "bl" | "br";
+  g?: Gravity;
   fp?: `${number}x${number}`;
-  f?: "auto" | "avif" | "webp" | "jpeg" | "png" | "gif";
+  crop?: string;
+  crop_g?: Gravity;
+  pad?: string;
+  flip?: "h" | "v" | "hv";
+  pixelate?: number;
+  f?: "auto" | "avif" | "webp" | "jpeg" | "png" | "gif" | "jxl" | "heif" | "tiff";
   q?: number;
+  progressive?: boolean;
+  lossless?: boolean;
+  png_palette?: boolean;
+  max_bytes?: number;
+  strip?: boolean;
+  keep?: string;
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  hue?: number;
+  grayscale?: boolean;
   bg?: string;
   blur?: number;
   sharpen?: number;
@@ -24,6 +53,14 @@ export interface TransformOptions {
   anim?: boolean;
   page?: number;
   dpi?: number;
+  wm?: string;
+  wm_url?: string;
+  wm_pos?: Gravity | "tile";
+  wm_opacity?: number;
+  wm_scale?: number;
+  wm_pad?: number;
+  dl?: boolean;
+  fn?: string;
   exp?: number;
   ck?: string;
 }
@@ -50,6 +87,15 @@ export function dynamicUrl(url: string): string {
   return `u/${b64}`;
 }
 
+export function encryptedUrl(base64EncKey: string, url: string): string {
+  const key = Buffer.from(base64EncKey.trim(), "base64url");
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(url, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `e/${Buffer.concat([iv, encrypted, tag]).toString("base64url")}`;
+}
+
 export class MediaProxyClient {
   private readonly baseUrl: string;
   private readonly tenantKey: string;
@@ -65,7 +111,11 @@ export class MediaProxyClient {
     const parts: string[] = [];
     for (const [k, v] of Object.entries(opts)) {
       if (v !== undefined && v !== null) {
-        parts.push(`${k}=${v}`);
+        if (k === "wm_url" && (String(v).startsWith("http://") || String(v).startsWith("https://"))) {
+          parts.push(`wm_url=${Buffer.from(String(v), "utf8").toString("base64url")}`);
+        } else {
+          parts.push(`${k}=${v}`);
+        }
       }
     }
     const ops = parts.length > 0 ? parts.join(",") : "_";

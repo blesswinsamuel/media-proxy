@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,12 +113,6 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	ev.Route = string(pr.Kind)
 	ev.Ops = pr.OpsRaw
-	if pr.Source.Kind == request.SourceDynamicURL {
-		ev.SourceURL = telemetry.RedactURL(pr.Source.URL)
-		ev.OriginHost = pr.Source.Host
-	} else {
-		ev.SourceURL = pr.Source.SourceName + "/" + pr.Source.Path
-	}
 
 	tenant, err := rt.auth.Verify(pr.TenantKey, pr.Signature, pr.SigningRest, pr.Exp, time.Now())
 	if err != nil {
@@ -126,6 +123,31 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ev.Tenant = tenant
+
+	if pr.Source.Kind == request.SourceEncryptedURL {
+		plainURL, decErr := rt.auth.DecryptSourceURL(pr.TenantKey, pr.Source.Encrypted)
+		if decErr != nil {
+			s.writeMappedError(sw, ev, decErr)
+			return
+		}
+		u, uErr := request.ValidateHTTPURL(plainURL)
+		if uErr != nil {
+			s.writeMappedError(sw, ev, uErr)
+			return
+		}
+		pr.Source = request.SourceRef{
+			Kind: request.SourceDynamicURL,
+			URL:  u.String(),
+			Host: strings.ToLower(u.Hostname()),
+		}
+	}
+
+	if pr.Source.Kind == request.SourceDynamicURL {
+		ev.SourceURL = telemetry.RedactURL(pr.Source.URL)
+		ev.OriginHost = pr.Source.Host
+	} else {
+		ev.SourceURL = pr.Source.SourceName + "/" + pr.Source.Path
+	}
 
 	ldr, originTarget, err := rt.registry.Resolve(tenant, pr.Source)
 	if err != nil {
@@ -370,6 +392,19 @@ func (s *Server) handleTransform(
 	ev *telemetry.AccessEvent, st *telemetry.ServerTiming,
 ) {
 	ctx := r.Context()
+	// Enforce watermark ACL / SSRF policy BEFORE serving any L1 or L2 cached entry.
+	wmSpec, err := s.authorizeWatermark(rt, ev.Tenant, pr.Transform)
+	if err != nil {
+		s.writeMappedError(w, ev, err)
+		return
+	}
+
+	chApplied := false
+	if rt.cfg.Processing.ClientHints {
+		w.Header().Set("Accept-CH", "DPR, Width, Viewport-Width")
+		chApplied = applyClientHints(&pr.Transform, r, rt.cfg.Processing.ClientHintsWidthStep)
+	}
+
 	acceptHeader := r.Header.Get("Accept")
 	acceptCaps := processor.InspectAccept(acceptHeader)
 
@@ -402,7 +437,7 @@ func (s *Server) handleTransform(
 				ct = sniffContentType(entry.Body)
 			}
 			ev.OutputFormat = ct
-			s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, ev, st)
+			s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, chApplied, ev, st)
 			return
 		}
 
@@ -432,7 +467,7 @@ func (s *Server) handleTransform(
 					ct = "image/webp"
 				}
 				ev.OutputFormat = ct
-				s.serveDerivedEntry(w, r, rt, pr, entry, ct, webpKey, ccOverride, negotiated, ev, st)
+				s.serveDerivedEntry(w, r, rt, pr, entry, ct, webpKey, ccOverride, negotiated, chApplied, ev, st)
 				return
 			}
 		}
@@ -442,6 +477,9 @@ func (s *Server) handleTransform(
 	origStart := time.Now()
 	origRes, fetched, err := s.ensureOriginal(ctx, rt, verKey, origKey, ldr, originTarget)
 	if err != nil {
+		if s.tryServeFallback(w, r, rt, pr, wmSpec, acceptHeader, negotiated, chApplied, err, ev, st) {
+			return
+		}
 		s.writeMappedError(w, ev, err)
 		return
 	}
@@ -464,7 +502,7 @@ func (s *Server) handleTransform(
 				ct = sniffContentType(entry.Body)
 			}
 			ev.OutputFormat = ct
-			s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, ev, st)
+			s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, chApplied, ev, st)
 			return
 		}
 		if negotiated && acceptCaps.PrefersAvif && acceptCaps.AcceptsWebp && rt.cfg.Processing.AsyncAvif && s.avifQueue != nil {
@@ -492,7 +530,7 @@ func (s *Server) handleTransform(
 					ct = "image/webp"
 				}
 				ev.OutputFormat = ct
-				s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, ev, st)
+				s.serveDerivedEntry(w, r, rt, pr, entry, ct, dk, ccOverride, negotiated, chApplied, ev, st)
 				return
 			}
 		}
@@ -514,6 +552,13 @@ func (s *Server) handleTransform(
 			return &transformVal{res: &processor.TransformResult{Data: data, ContentType: ct}}, nil
 		}
 
+		wmBytes, wmErr := s.loadWatermarkBytes(ctx, wmSpec)
+		if wmErr != nil {
+			return nil, wmErr
+		}
+		srcInput := origRes.Input
+		srcInput.WatermarkData = wmBytes
+
 		weight := transformWeight(pr.Transform)
 		release, tw, gw, usedW, err := s.fairSem.Acquire(ctx, ev.Tenant, weight)
 		if err != nil {
@@ -525,7 +570,7 @@ func (s *Server) handleTransform(
 		ev.QueueWaitMS += float64((tw + gw).Microseconds()) / 1000.0
 
 		vipsStart := time.Now()
-		res, pErr := rt.proc.Transform(ctx, origRes.Input, pr.Transform, acceptHeader)
+		res, pErr := rt.proc.Transform(ctx, srcInput, pr.Transform, acceptHeader)
 		vipsDur := time.Since(vipsStart)
 		s.metrics.ProcessingWeightInUse.Sub(float64(usedW))
 		release()
@@ -562,24 +607,22 @@ func (s *Server) handleTransform(
 	w.Header().Set("Content-Type", res.ContentType)
 	w.Header().Set("Cache-Control", s.cacheControlFor(pr, ccOverride))
 	w.Header().Set("ETag", `"`+cache.Sha256Hash(dk)+`"`)
-	if negotiated {
-		w.Header().Add("Vary", "Accept")
-	}
+	applyVaryHeaders(w, negotiated, chApplied)
+	applyContentDisposition(w, pr.Transform.Download, pr.Transform.Filename)
 	http.ServeContent(w, r, "", time.Now(), bytes.NewReader(res.Data))
 }
 
 func (s *Server) serveDerivedEntry(
 	w http.ResponseWriter, r *http.Request, rt *runtimeState, pr *request.ParsedRequest,
-	entry *cache.Entry, contentType, dk, ccOverride string, negotiated bool,
+	entry *cache.Entry, contentType, dk, ccOverride string, negotiated, chApplied bool,
 	ev *telemetry.AccessEvent, st *telemetry.ServerTiming,
 ) {
 	s.applyTimingHeader(w, rt, ev, st)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", s.cacheControlFor(pr, ccOverride))
 	w.Header().Set("ETag", `"`+cache.Sha256Hash(dk)+`"`)
-	if negotiated {
-		w.Header().Add("Vary", "Accept")
-	}
+	applyVaryHeaders(w, negotiated, chApplied)
+	applyContentDisposition(w, pr.Transform.Download, pr.Transform.Filename)
 	http.ServeContent(w, r, "", entry.Meta.ModTime, entry.Body)
 }
 
@@ -884,6 +927,8 @@ func (s *Server) writeMappedError(w http.ResponseWriter, ev *telemetry.AccessEve
 		status, code = http.StatusBadRequest, "bad_request"
 	case errors.Is(err, auth.ErrInvalidTenant), errors.Is(err, auth.ErrInvalidSignature):
 		status, code = http.StatusForbidden, "invalid_signature"
+	case errors.Is(err, auth.ErrInvalidEncryptedURL):
+		status, code = http.StatusForbidden, "invalid_encrypted_url"
 	case errors.Is(err, auth.ErrRevoked):
 		status, code = http.StatusForbidden, "revoked"
 	case errors.Is(err, auth.ErrExpired):
@@ -943,5 +988,160 @@ func firstNonEmpty(vals ...string) string {
 type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }
+
+type watermarkSpec struct {
+	filePath string
+	loader   origin.Loader
+	itemPath string
+}
+
+func (s *Server) authorizeWatermark(rt *runtimeState, tenant string, ops request.TransformOps) (*watermarkSpec, error) {
+	if ops.Watermark != "" {
+		fp, ldr, ip, err := rt.registry.ResolveWatermark(tenant, ops.Watermark, rt.cfg.Watermarks)
+		if err != nil {
+			return nil, err
+		}
+		return &watermarkSpec{filePath: fp, loader: ldr, itemPath: ip}, nil
+	}
+	if ops.WatermarkURL != "" {
+		ldr, u, err := rt.registry.ResolveDynamicURL(ops.WatermarkURL)
+		if err != nil {
+			return nil, err
+		}
+		return &watermarkSpec{loader: ldr, itemPath: u}, nil
+	}
+	return nil, nil
+}
+
+func (s *Server) loadWatermarkBytes(ctx context.Context, spec *watermarkSpec) ([]byte, error) {
+	if spec == nil {
+		return nil, nil
+	}
+	if spec.filePath != "" {
+		return os.ReadFile(spec.filePath)
+	}
+	cacheKey := "wm/" + cache.Sha256Hash(spec.loader.Type()+":"+spec.itemPath)
+	if e, err := s.origCache.Open(ctx, cacheKey); err == nil && e != nil {
+		defer e.Body.Close()
+		return io.ReadAll(e.Body)
+	}
+	var buf bytes.Buffer
+	if _, err := spec.loader.FetchToWriter(ctx, spec.itemPath, origin.OriginMeta{}, func() (io.WriteCloser, error) {
+		return nopWriteCloser{&buf}, nil
+	}); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+	_ = s.origCache.Put(ctx, cacheKey, data, cache.EntryMeta{})
+	return data, nil
+}
+
+func applyClientHints(ops *request.TransformOps, r *http.Request, step int) bool {
+	if step <= 0 {
+		step = 100
+	}
+	applied := false
+	if ops.Width == 0 {
+		rawW := firstNonEmpty(r.Header.Get("Sec-CH-Width"), r.Header.Get("Width"))
+		if rawW != "" {
+			if w, err := strconv.Atoi(strings.TrimSpace(rawW)); err == nil && w > 0 {
+				bucketed := ((w + step - 1) / step) * step
+				if bucketed > 4096 {
+					bucketed = 4096
+				}
+				ops.Width = bucketed
+				applied = true
+			}
+		}
+	}
+	if !ops.DPRExplicit {
+		rawDPR := firstNonEmpty(r.Header.Get("Sec-CH-DPR"), r.Header.Get("DPR"))
+		if rawDPR != "" {
+			if d, err := strconv.ParseFloat(strings.TrimSpace(rawDPR), 64); err == nil && d >= 1 && d <= 3 {
+				ops.DPR = math.Round(d*2) / 2
+				applied = true
+			}
+		}
+	}
+	return applied
+}
+
+func applyVaryHeaders(w http.ResponseWriter, negotiated, chApplied bool) {
+	if negotiated {
+		w.Header().Add("Vary", "Accept")
+	}
+	if chApplied {
+		w.Header().Add("Vary", "DPR")
+		w.Header().Add("Vary", "Width")
+	}
+}
+
+func applyContentDisposition(w http.ResponseWriter, download bool, filename string) {
+	if !download && filename == "" {
+		return
+	}
+	disp := "inline"
+	if download {
+		disp = "attachment"
+	}
+	if filename == "" {
+		w.Header().Set("Content-Disposition", disp)
+		return
+	}
+	clean := strings.Map(func(r rune) rune {
+		if r < 32 || r == '/' || r == '\\' || r == '"' || r == ';' {
+			return -1
+		}
+		return r
+	}, filename)
+	if clean == "" {
+		clean = "media"
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, disp, clean, url.PathEscape(clean)))
+}
+
+func (s *Server) tryServeFallback(
+	w http.ResponseWriter, r *http.Request, rt *runtimeState, pr *request.ParsedRequest,
+	wmSpec *watermarkSpec, acceptHeader string, negotiated, chApplied bool, origErr error,
+	ev *telemetry.AccessEvent, st *telemetry.ServerTiming,
+) bool {
+	if errors.Is(origErr, origin.ErrForbidden) || errors.Is(origErr, origin.ErrSSRFBlocked) {
+		return false
+	}
+	isNotFound := errors.Is(origErr, origin.ErrNotFound)
+	if !isNotFound && !rt.cfg.Processing.FallbackOnError {
+		return false
+	}
+
+	fbPath := rt.cfg.Processing.FallbackImage
+	if pr.Source.Kind == request.SourceNamed {
+		if sc, ok := rt.cfg.Sources[pr.Source.SourceName]; ok && sc.FallbackImage != "" {
+			fbPath = sc.FallbackImage
+		}
+	}
+	if fbPath == "" {
+		return false
+	}
+
+	ctx := r.Context()
+	wmBytes, _ := s.loadWatermarkBytes(ctx, wmSpec)
+	res, err := rt.proc.Transform(ctx, processor.SourceInput{FilePath: fbPath, WatermarkData: wmBytes}, pr.Transform, acceptHeader)
+	if err != nil {
+		return false
+	}
+
+	ev.CacheStatus = "FALLBACK"
+	ev.OutputFormat = res.Format
+	ev.OutputWidth = res.OutputWidth
+	ev.OutputHeight = res.OutputHeight
+	w.Header().Set("X-Fallback", "true")
+	s.applyTimingHeader(w, rt, ev, st)
+	w.Header().Set("Content-Type", res.ContentType)
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	applyVaryHeaders(w, negotiated, chApplied)
+	applyContentDisposition(w, pr.Transform.Download, pr.Transform.Filename)
+	http.ServeContent(w, r, "", time.Now(), bytes.NewReader(res.Data))
+	return true
+}
 
 var _ = os.ErrNotExist

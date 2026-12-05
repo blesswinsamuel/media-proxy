@@ -168,6 +168,14 @@ func TestE2E_FullFlow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fsDir, "hero.jpg"), opaqueJPG, 0644); err != nil {
 		t.Fatal(err)
 	}
+	wmFile := filepath.Join(t.TempDir(), "wm.png")
+	if err := os.WriteFile(wmFile, pngBytes(40, 20, color.RGBA{R: 255, G: 255, B: 255, A: 200}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fbFile := filepath.Join(t.TempDir(), "fallback.png")
+	if err := os.WriteFile(fbFile, pngBytes(80, 80, color.RGBA{R: 120, G: 120, B: 120, A: 255}), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	masterSecret := "e2e-master-secret"
 	adminToken := "e2e-admin-token"
@@ -193,9 +201,17 @@ sources:
     allowed_tenants: ["*"]
     base_url: "` + upstream.URL + `/"
     allow_private_ips: true
+    fallback_image: "` + fbFile + `"
+watermarks:
+  brand:
+    allowed_tenants: ["acme"]
+    file: "` + wmFile + `"
 dynamic_urls:
   enabled: true
   allow_private_ips: true
+processing:
+  client_hints: true
+  client_hints_width_step: 100
 cache:
   l1:
     enabled: true
@@ -245,21 +261,23 @@ cache:
 	defer admin.Close()
 
 	acmeSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy", "acme:v1")
+	acmeEnc, _ := auth.DeriveTenantEncKey([]byte(masterSecret), "media-proxy", "acme:v1")
 	acmeClient, _ := mediaproxy.NewClient(proxy.URL, "acme:v1", auth.FormatSecret(acmeSec))
 
 	betaSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy", "beta:v1")
 	betaClient, _ := mediaproxy.NewClient(proxy.URL, "beta:v1", auth.FormatSecret(betaSec))
 
 	uCover := acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=160,h=160,fit=cover,fp=0.2x0.8,f=webp")
+	encSrc, _ := mediaproxy.EncryptedURL(auth.FormatSecret(acmeEnc), upstream.URL+"/photo.jpg")
 
 	tests := []struct {
 		name       string
 		url        string
-		accept     string
+		headers    http.Header
 		wantStatus int
 		wantCT     string
 		wantXCache string
-		checkBody  func(t *testing.T, body []byte)
+		checkResp  func(t *testing.T, h http.Header, body []byte)
 	}{
 		{
 			name:       "fs focal-point cover transform miss",
@@ -271,23 +289,67 @@ cache:
 		{
 			name:       "opaque auto fallback to jpeg",
 			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=100,f=auto"),
-			accept:     "*/*",
+			headers:    http.Header{"Accept": []string{"*/*"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/jpeg",
 		},
 		{
 			name:       "alpha auto fallback to png",
 			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "alpha.png"), "w=100,f=auto"),
-			accept:     "*/*",
+			headers:    http.Header{"Accept": []string{"*/*"}},
 			wantStatus: http.StatusOK,
 			wantCT:     "image/png",
+		},
+		{
+			name:       "encrypted url with crop flip grayscale pad and max_bytes",
+			url:        acmeClient.TransformURL(encSrc, "crop=0.5x0.5,flip=h,grayscale=true,pad=8,bg=ffffff,w=120,f=jpeg,max_bytes=8000,dl=true,fn=out.jpg"),
+			wantStatus: http.StatusOK,
+			wantCT:     "image/jpeg",
+			checkResp: func(t *testing.T, h http.Header, body []byte) {
+				if len(body) > 8000 {
+					t.Fatalf("expected <= 8000 bytes, got %d", len(body))
+				}
+				if !strings.Contains(h.Get("Content-Disposition"), `attachment; filename="out.jpg"`) {
+					t.Fatalf("unexpected Content-Disposition: %q", h.Get("Content-Disposition"))
+				}
+			},
+		},
+		{
+			name:       "watermark allowed for acme",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=160,wm=brand,wm_pos=tile,wm_opacity=0.4,f=webp"),
+			wantStatus: http.StatusOK,
+			wantCT:     "image/webp",
+		},
+		{
+			name:       "watermark blocked for beta",
+			url:        betaClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=160,wm=brand,f=webp"),
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "fallback image on 404",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "missing.jpg"), "w=64,f=png"),
+			wantStatus: http.StatusOK,
+			wantCT:     "image/png",
+			wantXCache: "FALLBACK",
+		},
+		{
+			name:       "client hints width bucketing",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "f=webp"),
+			headers:    http.Header{"Sec-CH-Width": []string{"150"}, "Sec-CH-DPR": []string{"2"}},
+			wantStatus: http.StatusOK,
+			wantCT:     "image/webp",
+			checkResp: func(t *testing.T, h http.Header, _ []byte) {
+				if h.Get("Accept-CH") == "" {
+					t.Fatal("expected Accept-CH header")
+				}
+			},
 		},
 		{
 			name:       "dynamic url single-pass metadata",
 			url:        acmeClient.MetaURL(mediaproxy.DynamicURL(upstream.URL+"/photo.jpg"), "thumbhash,blurhash,potatowebp,palette"),
 			wantStatus: http.StatusOK,
 			wantCT:     "application/json",
-			checkBody: func(t *testing.T, body []byte) {
+			checkResp: func(t *testing.T, _ http.Header, body []byte) {
 				var mr processor.MetadataResult
 				if err := json.Unmarshal(body, &mr); err != nil {
 					t.Fatal(err)
@@ -312,8 +374,10 @@ cache:
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodGet, tc.url, nil)
-			if tc.accept != "" {
-				req.Header.Set("Accept", tc.accept)
+			for k, vs := range tc.headers {
+				for _, v := range vs {
+					req.Header.Add(k, v)
+				}
 			}
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -330,8 +394,8 @@ cache:
 			if tc.wantXCache != "" && resp.Header.Get("X-Cache") != tc.wantXCache {
 				t.Fatalf("X-Cache=%q, want %q", resp.Header.Get("X-Cache"), tc.wantXCache)
 			}
-			if tc.checkBody != nil {
-				tc.checkBody(t, body)
+			if tc.checkResp != nil {
+				tc.checkResp(t, resp.Header, body)
 			}
 		})
 	}

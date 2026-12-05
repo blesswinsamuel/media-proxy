@@ -95,12 +95,19 @@ func ParseBytesValue(s string) (int64, error) {
 }
 
 type Config struct {
-	Server      ServerConfig            `yaml:"server"`
-	Auth        AuthConfig              `yaml:"auth"`
-	Sources     map[string]SourceConfig `yaml:"sources"`
-	DynamicURLs DynamicURLsConfig       `yaml:"dynamic_urls"`
-	Cache       CacheConfig             `yaml:"cache"`
-	Processing  ProcessingConfig        `yaml:"processing"`
+	Server      ServerConfig               `yaml:"server"`
+	Auth        AuthConfig                 `yaml:"auth"`
+	Sources     map[string]SourceConfig    `yaml:"sources"`
+	Watermarks  map[string]WatermarkConfig `yaml:"watermarks"`
+	DynamicURLs DynamicURLsConfig          `yaml:"dynamic_urls"`
+	Cache       CacheConfig                `yaml:"cache"`
+	Processing  ProcessingConfig           `yaml:"processing"`
+}
+
+type WatermarkConfig struct {
+	AllowedTenants []string `yaml:"allowed_tenants"`
+	File           string   `yaml:"file"`
+	Source         string   `yaml:"source"` // "<source_name>/<path>"
 }
 
 type ServerConfig struct {
@@ -134,6 +141,7 @@ type SourceConfig struct {
 	AllowPrivateIPs bool              `yaml:"allow_private_ips"`
 	Timeout         Duration          `yaml:"timeout"`
 	Root            string            `yaml:"root"`
+	FallbackImage   string            `yaml:"fallback_image"`
 }
 
 type DynamicURLsConfig struct {
@@ -199,6 +207,10 @@ type ProcessingConfig struct {
 	AsyncAvif               bool               `yaml:"async_avif"`
 	StripMetadata           bool               `yaml:"strip_metadata"`
 	NeverLargerThanOriginal bool               `yaml:"never_larger_than_original"`
+	FallbackImage           string             `yaml:"fallback_image"`
+	FallbackOnError         bool               `yaml:"fallback_on_error"`
+	ClientHints             bool               `yaml:"client_hints"`
+	ClientHintsWidthStep    int                `yaml:"client_hints_width_step"`
 	Defaults                ProcessingDefaults `yaml:"defaults"`
 }
 
@@ -208,6 +220,8 @@ type ProcessingDefaults struct {
 	WebpEffort  int `yaml:"webp_effort"`
 	AvifQuality int `yaml:"avif_quality"`
 	AvifEffort  int `yaml:"avif_effort"`
+	JxlQuality  int `yaml:"jxl_quality"`
+	HeifQuality int `yaml:"heif_quality"`
 }
 
 // DefaultConfig returns a Config populated with production-ready defaults.
@@ -228,7 +242,8 @@ func DefaultConfig() *Config {
 		Auth: AuthConfig{
 			Salt: "media-proxy",
 		},
-		Sources: make(map[string]SourceConfig),
+		Sources:    make(map[string]SourceConfig),
+		Watermarks: make(map[string]WatermarkConfig),
 		DynamicURLs: DynamicURLsConfig{
 			Enabled:            true,
 			MaxRedirects:       3,
@@ -273,12 +288,15 @@ func DefaultConfig() *Config {
 			AsyncAvif:               true,
 			StripMetadata:           true,
 			NeverLargerThanOriginal: true,
+			ClientHintsWidthStep:    100,
 			Defaults: ProcessingDefaults{
 				JpegQuality: 82,
 				WebpQuality: 80,
 				WebpEffort:  3,
 				AvifQuality: 75,
 				AvifEffort:  2,
+				JxlQuality:  80,
+				HeifQuality: 80,
 			},
 		},
 	}
@@ -387,6 +405,30 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("source %q: unsupported type %q (expected s3, http, or fs)", name, src.Type)
 		}
 		c.Sources[name] = src
+	}
+
+	for name, wm := range c.Watermarks {
+		if name == "" || strings.ContainsAny(name, "/\\ ,") {
+			return fmt.Errorf("invalid watermark name %q", name)
+		}
+		hasFile := wm.File != ""
+		hasSource := wm.Source != ""
+		if hasFile == hasSource {
+			return fmt.Errorf("watermark %q: specify exactly one of file or source", name)
+		}
+		if hasSource {
+			srcName, itemPath, ok := strings.Cut(strings.TrimPrefix(wm.Source, "/"), "/")
+			if !ok || srcName == "" || itemPath == "" {
+				return fmt.Errorf("watermark %q: source must be in format \"<source_name>/<path>\"", name)
+			}
+			if _, exists := c.Sources[srcName]; !exists {
+				return fmt.Errorf("watermark %q: unknown source %q", name, srcName)
+			}
+		}
+	}
+
+	if c.Processing.ClientHintsWidthStep <= 0 {
+		c.Processing.ClientHintsWidthStep = 100
 	}
 
 	if c.Cache.L1.Enabled && c.Cache.L1.Dir == "" {

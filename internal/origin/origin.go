@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/blesswinsamuel/media-proxy/internal/config"
 	"github.com/blesswinsamuel/media-proxy/internal/request"
@@ -133,6 +135,47 @@ func (r *Registry) Resolve(tenant string, ref request.SourceRef) (Loader, string
 	default:
 		return nil, "", fmt.Errorf("%w: unknown source kind", ErrNotFound)
 	}
+}
+
+// ResolveDynamicURL validates a dynamic HTTP(S) URL (such as wm_url) against
+// dynamic_urls host policies without requiring a SourceRef.
+func (r *Registry) ResolveDynamicURL(rawURL string) (Loader, string, error) {
+	if !r.dynCfg.Enabled || r.dynamic == nil {
+		return nil, "", fmt.Errorf("%w: dynamic URLs are disabled", ErrForbidden)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return nil, "", fmt.Errorf("%w: invalid dynamic URL", ErrNotFound)
+	}
+	host := strings.ToLower(u.Hostname())
+	if !IsHostAllowed(host, r.dynCfg.AllowedHosts, r.dynCfg.BlockedHosts) {
+		return nil, "", fmt.Errorf("%w: host %q is not allowed", ErrSSRFBlocked, host)
+	}
+	return r.dynamic, u.String(), nil
+}
+
+// ResolveWatermark enforces fail-closed allowed_tenants ACLs for a named
+// watermark and returns either a local file path or a source Loader + path.
+func (r *Registry) ResolveWatermark(tenant, name string, wms map[string]config.WatermarkConfig) (filePath string, ldr Loader, itemPath string, err error) {
+	wm, ok := wms[name]
+	if !ok {
+		return "", nil, "", fmt.Errorf("%w: unknown watermark %q", ErrNotFound, name)
+	}
+	if !isTenantAllowed(tenant, wm.AllowedTenants) {
+		return "", nil, "", fmt.Errorf("%w: tenant %q cannot use watermark %q", ErrForbidden, tenant, name)
+	}
+	if wm.File != "" {
+		return wm.File, nil, "", nil
+	}
+	srcName, path, ok := strings.Cut(strings.TrimPrefix(wm.Source, "/"), "/")
+	if !ok {
+		return "", nil, "", fmt.Errorf("%w: invalid watermark source %q", ErrNotFound, wm.Source)
+	}
+	entry, ok := r.sources[srcName]
+	if !ok {
+		return "", nil, "", fmt.Errorf("%w: unknown watermark source %q", ErrNotFound, srcName)
+	}
+	return "", entry.loader, path, nil
 }
 
 // Close releases any underlying origin resources (such as open os.Root handles).

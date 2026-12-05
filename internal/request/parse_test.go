@@ -8,6 +8,7 @@ import (
 
 func TestParse(t *testing.T) {
 	b64Presigned := base64.RawURLEncoding.EncodeToString([]byte("https://example.com/img.jpg?X-Amz-Signature=abc&v=2"))
+	b64Watermark := base64.RawURLEncoding.EncodeToString([]byte("https://cdn.example.com/wm.png"))
 
 	tests := []struct {
 		name    string
@@ -40,6 +41,43 @@ func TestParse(t *testing.T) {
 			},
 		},
 		{
+			name: "extended visual, watermark, encoder, and download directives",
+			url:  "/acme/SIG/crop=0.5x0.5:0.2x0.1,crop_g=top,pad=10x20x30x40,flip=hv,pixelate=8,f=jxl,progressive=true,lossless=true,png_palette=true,max_bytes=50000,strip=false,keep=icc+copyright,brightness=1.2,contrast=1.1,saturation=0.8,hue=15,grayscale=true,wm=brand,wm_pos=tile,wm_opacity=0.35,wm_scale=0.25,wm_pad=8,dl=true,fn=pic.jxl/s/uploads/cat.jpg",
+			check: func(t *testing.T, pr *ParsedRequest) {
+				tr := pr.Transform
+				if tr.Crop == nil || !tr.Crop.Normalized || !tr.Crop.HasOffset || tr.Crop.Width != 0.5 || tr.CropGravity != "top" {
+					t.Fatalf("unexpected crop: %+v", tr.Crop)
+				}
+				if tr.Pad == nil || tr.Pad.Top != 10 || tr.Pad.Right != 20 || tr.Pad.Bottom != 30 || tr.Pad.Left != 40 {
+					t.Fatalf("unexpected pad: %+v", tr.Pad)
+				}
+				if tr.Flip != "hv" || tr.Pixelate != 8 || tr.Format != "jxl" || tr.MaxBytes != 50000 {
+					t.Fatalf("unexpected flip/pixelate/format/max_bytes: %+v", tr)
+				}
+				if tr.Keep != "copyright+icc" || tr.Strip == nil || *tr.Strip {
+					t.Fatalf("unexpected strip/keep: %v %q", tr.Strip, tr.Keep)
+				}
+				if tr.Brightness != 1.2 || tr.Contrast != 1.1 || tr.Saturation != 0.8 || tr.Hue != 15 || !tr.Grayscale {
+					t.Fatalf("unexpected color ops: %+v", tr)
+				}
+				if tr.Watermark != "brand" || tr.WatermarkPos != "tile" || tr.WatermarkOpacity != 0.35 || tr.WatermarkScale != 0.25 || tr.WatermarkPad != 8 {
+					t.Fatalf("unexpected watermark: %+v", tr)
+				}
+				if !tr.Download || tr.Filename != "pic.jxl" {
+					t.Fatalf("unexpected dl/fn: %v %q", tr.Download, tr.Filename)
+				}
+			},
+		},
+		{
+			name: "wm_url decoded and validated",
+			url:  "/acme/SIG/wm_url=" + b64Watermark + "/s/uploads/cat.jpg",
+			check: func(t *testing.T, pr *ParsedRequest) {
+				if pr.Transform.WatermarkURL != "https://cdn.example.com/wm.png" {
+					t.Fatalf("unexpected WatermarkURL: %q", pr.Transform.WatermarkURL)
+				}
+			},
+		},
+		{
 			name: "dynamic base64url with format suffix and presign strip",
 			url:  "/acme/SIG/_/u/" + b64Presigned + ".webp",
 			check: func(t *testing.T, pr *ParsedRequest) {
@@ -51,6 +89,18 @@ func TestParse(t *testing.T) {
 				}
 				if got := pr.SourceCacheIdentity(true); got != "u:https://example.com/img.jpg?v=2" {
 					t.Fatalf("expected stripped presign identity, got %q", got)
+				}
+			},
+		},
+		{
+			name: "encrypted source url with optional format extension",
+			url:  "/acme:v1/SIG/w=300/e/AbCdEf123456.jxl",
+			check: func(t *testing.T, pr *ParsedRequest) {
+				if pr.Source.Kind != SourceEncryptedURL || pr.Source.Encrypted != "AbCdEf123456" {
+					t.Fatalf("unexpected encrypted source: %+v", pr.Source)
+				}
+				if pr.Transform.Format != "jxl" || !pr.Transform.FormatExplicit {
+					t.Fatalf("expected .jxl ext hint, got %+v", pr.Transform)
 				}
 			},
 		},
@@ -98,6 +148,10 @@ func TestParse(t *testing.T) {
 		{name: "rejects file scheme", url: "/acme/SIG/w=100/plain/file:///etc/passwd", wantErr: true},
 		{name: "rejects userinfo in url", url: "/acme/SIG/w=100/plain/http://user:pass@example.com/a.jpg", wantErr: true},
 		{name: "rejects unknown directive", url: "/acme/SIG/unknown=1/s/uploads/a.jpg", wantErr: true},
+		{name: "rejects invalid crop", url: "/acme/SIG/crop=0x100/s/uploads/a.jpg", wantErr: true},
+		{name: "rejects invalid pad tuple length", url: "/acme/SIG/pad=1x2x3/s/uploads/a.jpg", wantErr: true},
+		{name: "rejects invalid keep flag", url: "/acme/SIG/keep=bogus/s/uploads/a.jpg", wantErr: true},
+		{name: "rejects invalid pixelate", url: "/acme/SIG/pixelate=1/s/uploads/a.jpg", wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -120,8 +174,8 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestTransformOps_CanonicalKeyExcludesExpAndCK(t *testing.T) {
-	r1 := httptest.NewRequest("GET", "/acme/S/w=400,h=300,fit=cover,exp=1799000000,ck=alias/s/uploads/cat.jpg", nil)
+func TestTransformOps_CanonicalKeyExcludesExpCKDownloadFilename(t *testing.T) {
+	r1 := httptest.NewRequest("GET", "/acme/S/w=400,h=300,fit=cover,dl=true,fn=cat.webp,exp=1799000000,ck=alias/s/uploads/cat.jpg", nil)
 	r2 := httptest.NewRequest("GET", "/acme/S/w=400,h=300,fit=cover/s/uploads/cat.jpg", nil)
 	p1, err := Parse(r1)
 	if err != nil {
@@ -132,6 +186,6 @@ func TestTransformOps_CanonicalKeyExcludesExpAndCK(t *testing.T) {
 		t.Fatal(err)
 	}
 	if p1.Transform.CanonicalKey("webp") != p2.Transform.CanonicalKey("webp") {
-		t.Fatalf("canonical keys should match when only exp/ck differ")
+		t.Fatalf("canonical keys should match when only exp/ck/dl/fn differ")
 	}
 }

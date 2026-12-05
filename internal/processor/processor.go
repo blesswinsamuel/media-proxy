@@ -14,10 +14,12 @@ var (
 	ErrInvalidFormat  = errors.New("unsupported image format")
 )
 
-// SourceInput points to an original image either on disk (FilePath) or in memory (Data).
+// SourceInput points to an original image either on disk (FilePath) or in memory (Data),
+// along with optional preloaded WatermarkData bytes.
 type SourceInput struct {
-	FilePath string
-	Data     []byte
+	FilePath      string
+	Data          []byte
+	WatermarkData []byte
 }
 
 type TransformResult struct {

@@ -127,6 +127,16 @@ func TestLoadBytes_FailFastValidation(t *testing.T) {
 			yaml: "auth:\n  allow_unsafe: true\ncache:\n  l2:\n    enabled: true\n",
 			want: "cache.l2.bucket",
 		},
+		{
+			name: "watermark missing file and source",
+			yaml: "auth:\n  allow_unsafe: true\nwatermarks:\n  logo:\n    allowed_tenants: [\"acme\"]\n",
+			want: "specify exactly one of file or source",
+		},
+		{
+			name: "watermark unknown source",
+			yaml: "auth:\n  allow_unsafe: true\nwatermarks:\n  logo:\n    source: \"missing/logo.png\"\n",
+			want: "unknown source",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
