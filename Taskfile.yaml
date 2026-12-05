@@ -2,41 +2,31 @@ version: 3
 
 tasks:
   start:
+    desc: Run media-proxy v2 locally using config.yaml
     cmds:
-      # CGO_CFLAGS_ALLOW="-Xpreprocessor"
-      # tip: install vips via nix (`nix profile install nixpkgs#vips nixpkgs#pkg-config`) if you run across any error while compiling
-      - SECRET=mylocalsecret go run .
+      - nix develop -c go run . serve --config {{ .CONFIG | default "config.yaml" }}
 
-  open-file:
+  keygen:
+    desc: Derive a tenant signing secret (e.g. task keygen -- --tenant acme --version v1)
     cmds:
-      - open "http://localhost:8080/{{ .HASH }}/{{ .TYPE }}/{{ .PATH }}"
-    vars:
-      SECRET: mylocalsecret
-      TYPE: "{{ .CLI_ARGS | splitArgs | first }}"
-      PATH: "{{ index (.CLI_ARGS | splitArgs) 1 }}"
-      HASH_SCRIPT: |
-        const crypto = require('crypto')
-        const secret = "{{ .SECRET }}"
-        const path = "{{ .TYPE }}/{{ .PATH }}"
-        const hash = crypto.createHmac('sha256', secret)
-          .update(path)
-          .digest('base64')
-          .replace(/\+/g, '-').replace(/\//g, '_')
-        console.log(hash)
-      HASH:
-        sh: |
-          echo {{ .HASH_SCRIPT | shellQuote }} | node
+      - nix develop -c go run . keygen {{ .CLI_ARGS }}
 
   test:
-    desc: Run unit tests
+    desc: Run unit tests with race detector
     cmds:
-      - go test ./internal/...
+      - nix develop -c go test -race ./internal/... ./sdk/...
 
   test:e2e:
     desc: Run end-to-end tests
     cmds:
-      - go test ./e2e/... -v -timeout 60s
+      - nix develop -c go test ./e2e/... -v -timeout 60s
+
+  vet:
+    desc: Run go vet
+    cmds:
+      - nix develop -c go vet ./...
 
   podman-buildx:
+    desc: Build multi-arch container image
     cmds:
       - podman buildx build --platform linux/arm64,linux/amd64 . -t blesswinsamuel/media-proxy

@@ -3,454 +3,353 @@ package e2e
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
-	"strconv"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	"github.com/blesswinsamuel/media-proxy/internal/auth"
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
-	"github.com/blesswinsamuel/media-proxy/internal/loader"
-	"github.com/blesswinsamuel/media-proxy/internal/mediaprocessor"
+	"github.com/blesswinsamuel/media-proxy/internal/config"
+	"github.com/blesswinsamuel/media-proxy/internal/processor"
 	"github.com/blesswinsamuel/media-proxy/internal/server"
+	mediaproxy "github.com/blesswinsamuel/media-proxy/sdk/go"
 	"github.com/davidbyttow/govips/v2/vips"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 )
 
-const testSecret = "test-e2e-secret"
-
-var testServerURL string
-
 func TestMain(m *testing.M) {
-	os.Exit(setup(m))
+	vips.LoggingSettings(nil, vips.LogLevelWarning)
+	vips.Startup(&vips.Config{ConcurrencyLevel: 2})
+	code := m.Run()
+	vips.Shutdown()
+	os.Exit(code)
 }
 
-func setup(m *testing.M) int {
-	vips.LoggingSettings(nil, vips.LogLevelWarning)
-	vips.Startup(&vips.Config{
-		ConcurrencyLevel: 2,
-		MaxCacheFiles:    0,
-		MaxCacheMem:      0,
-		MaxCacheSize:     0,
-	})
-	defer vips.Shutdown()
+func pngBytes(w, h int, c color.RGBA) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
 
-	upstreamMux := http.NewServeMux()
-	upstreamMux.HandleFunc("/test.png", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(createTestPNG(400, 300))
-	})
-	upstreamMux.HandleFunc("/test.jpg", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Write(createTestJPEG(400, 300))
-	})
-	upstreamMux.HandleFunc("/notfound.png", func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	})
-	upstream := httptest.NewServer(upstreamMux)
+func jpegBytes(w, h int) []byte {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, color.RGBA{R: uint8(x * 255 / w), G: uint8(y * 255 / h), B: 120, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	_ = jpeg.Encode(&buf, img, nil)
+	return buf.Bytes()
+}
+
+type mockL2S3 struct {
+	mu   sync.Mutex
+	objs map[string]struct {
+		data []byte
+		ct   string
+		meta map[string]string
+	}
+}
+
+func newMockL2S3() *mockL2S3 {
+	return &mockL2S3{
+		objs: make(map[string]struct {
+			data []byte
+			ct   string
+			meta map[string]string
+		}),
+	}
+}
+
+func (m *mockL2S3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	o, ok := m.objs[aws.ToString(in.Key)]
+	if !ok {
+		return nil, &smithy.GenericAPIError{Code: "NoSuchKey", Message: "not found"}
+	}
+	return &s3.GetObjectOutput{
+		Body:        io.NopCloser(bytes.NewReader(o.data)),
+		ContentType: aws.String(o.ct),
+		Metadata:    o.meta,
+	}, nil
+}
+
+func (m *mockL2S3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	b, _ := io.ReadAll(in.Body)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objs[aws.ToString(in.Key)] = struct {
+		data []byte
+		ct   string
+		meta map[string]string
+	}{data: b, ct: aws.ToString(in.ContentType), meta: in.Metadata}
+	return &s3.PutObjectOutput{}, nil
+}
+
+func (m *mockL2S3) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objs, aws.ToString(in.Key))
+	return &s3.DeleteObjectOutput{}, nil
+}
+
+func (m *mockL2S3) DeleteObjects(_ context.Context, in *s3.DeleteObjectsInput, _ ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, o := range in.Delete.Objects {
+		delete(m.objs, aws.ToString(o.Key))
+	}
+	return &s3.DeleteObjectsOutput{}, nil
+}
+
+func (m *mockL2S3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pref := aws.ToString(in.Prefix)
+	var out []types.Object
+	for k := range m.objs {
+		if strings.HasPrefix(k, pref) {
+			kc := k
+			out = append(out, types.Object{Key: &kc})
+		}
+	}
+	return &s3.ListObjectsV2Output{Contents: out}, nil
+}
+
+func (m *mockL2S3) HeadBucket(context.Context, *s3.HeadBucketInput, ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	return &s3.HeadBucketOutput{}, nil
+}
+
+func TestE2E_FullFlow(t *testing.T) {
+	alphaPNG := pngBytes(300, 200, color.RGBA{R: 255, G: 0, B: 0, A: 128})
+	opaqueJPG := jpegBytes(400, 300)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha.png":
+			w.Header().Set("ETag", `"alpha-1"`)
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(alphaPNG)
+		case "/photo.jpg":
+			w.Header().Set("ETag", `"photo-1"`)
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(opaqueJPG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
 	defer upstream.Close()
 
-	mainPort, err := getFreePort()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to get free port: %v\n", err)
-		return 1
+	fsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fsDir, "hero.jpg"), opaqueJPG, 0644); err != nil {
+		t.Fatal(err)
 	}
-	metricsPort, err := getFreePort()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to get free port: %v\n", err)
-		return 1
-	}
-	testServerURL = fmt.Sprintf("http://localhost:%d", mainPort)
 
-	mp := mediaprocessor.NewMediaProcessor(mediaprocessor.MediaProcessorConfig{})
-	l := loader.NewHTTPLoader(upstream.URL + "/")
-	noopCache := cache.NewNoopCache()
-	srv := server.NewServer(server.ServerConfig{
-		Port:        strconv.Itoa(mainPort),
-		MetricsPort: strconv.Itoa(metricsPort),
-		Secret:      testSecret,
-		Concurrency: 4,
-	}, mp, l, noopCache, noopCache, noopCache)
-	srv.Start()
+	masterSecret := "e2e-master-secret"
+	adminToken := "e2e-admin-token"
+	cacheDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	writeCfg := func(revoked string) {
+		yaml := `
+server:
+  admin_token: "` + adminToken + `"
+  server_timing: true
+auth:
+  master_secrets:
+    - "` + masterSecret + `"
+  revoked: [` + revoked + `]
+sources:
+  uploads:
+    type: fs
+    allowed_tenants: ["acme"]
+    root: "` + fsDir + `"
+  cms:
+    type: http
+    allowed_tenants: ["*"]
+    base_url: "` + upstream.URL + `/"
+    allow_private_ips: true
+dynamic_urls:
+  enabled: true
+  allow_private_ips: true
+cache:
+  l1:
+    enabled: true
+    dir: "` + cacheDir + `"
+`
+		if err := os.WriteFile(cfgPath, []byte(yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg("")
+
+	store, err := config.NewStore(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1Orig, err := cache.NewFsCache(filepath.Join(cacheDir, "original"), cache.FsCacheOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1Der, err := cache.NewFsCache(filepath.Join(cacheDir, "derived"), cache.FsCacheOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2Mock := newMockL2S3()
+	l2 := cache.NewS3CacheWithClient(config.L2CacheConfig{
+		Bucket:            "cache",
+		Prefix:            "v2",
+		AsyncWriteWorkers: 2,
+		AsyncWriteQueue:   32,
+	}, l2Mock, nil)
+
+	srv, err := server.New(context.Background(), server.Options{
+		ConfigStore:  store,
+		OrigCache:    l1Orig,
+		DerivedCache: cache.NewTieredCache(l1Der, l2),
+		Logger:       zerolog.Nop(),
+		Registry:     prometheus.NewRegistry(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer srv.Stop()
 
-	if err := waitForServer(testServerURL, 5*time.Second); err != nil {
-		fmt.Fprintf(os.Stderr, "server did not start: %v\n", err)
-		return 1
-	}
+	proxy := httptest.NewServer(srv.Handler())
+	defer proxy.Close()
+	admin := httptest.NewServer(srv.AdminHandler())
+	defer admin.Close()
 
-	return m.Run()
-}
+	// Derive tenant keys via HKDF and use sdk/go
+	acmeSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy-v2", "acme:v1")
+	acmeClient, _ := mediaproxy.NewClient(proxy.URL, "acme:v1", auth.FormatSecret(acmeSec))
 
-func TestMetadata(t *testing.T) {
-	tests := []struct {
-		name        string
-		mediaPath   string
-		params      url.Values
-		wantStatus  int
-		checkResult func(t *testing.T, meta mediaprocessor.MetadataResponse)
-	}{
-		{
-			name:       "basic dimensions",
-			mediaPath:  "test.png",
-			wantStatus: http.StatusOK,
-			checkResult: func(t *testing.T, meta mediaprocessor.MetadataResponse) {
-				if meta.Width != 400 {
-					t.Errorf("expected width 400, got %d", meta.Width)
-				}
-				if meta.Height != 300 {
-					t.Errorf("expected height 300, got %d", meta.Height)
-				}
-				if meta.Format == "" {
-					t.Error("expected non-empty format field")
-				}
-			},
-		},
-		{
-			name:       "thumbhash",
-			mediaPath:  "test.png",
-			params:     url.Values{"thumbhash": []string{"true"}},
-			wantStatus: http.StatusOK,
-			checkResult: func(t *testing.T, meta mediaprocessor.MetadataResponse) {
-				if meta.Thumbhash == "" {
-					t.Error("expected non-empty thumbhash field")
-				}
-			},
-		},
-		{
-			name:       "blurhash",
-			mediaPath:  "test.png",
-			params:     url.Values{"blurhash": []string{"true"}},
-			wantStatus: http.StatusOK,
-			checkResult: func(t *testing.T, meta mediaprocessor.MetadataResponse) {
-				if meta.Blurhash == "" {
-					t.Error("expected non-empty blurhash field")
-				}
-			},
-		},
-		{
-			name:       "not found",
-			mediaPath:  "notfound.png",
-			wantStatus: http.StatusInternalServerError,
-		},
-	}
+	betaSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy-v2", "beta:v1")
+	betaClient, _ := mediaproxy.NewClient(proxy.URL, "beta:v1", auth.FormatSecret(betaSec))
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			resp := doRequest(t, "metadata", tc.mediaPath, tc.params, nil)
-			defer resp.Body.Close()
-
-			if resp.StatusCode != tc.wantStatus {
-				body, _ := io.ReadAll(resp.Body)
-				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, resp.StatusCode, body)
-			}
-			if tc.wantStatus != http.StatusOK {
-				return
-			}
-			if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
-				t.Errorf("expected Content-Type application/json, got %q", ct)
-			}
-			if tc.checkResult != nil {
-				var meta mediaprocessor.MetadataResponse
-				if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
-					t.Fatalf("failed to decode metadata response: %v", err)
-				}
-				tc.checkResult(t, meta)
-			}
-		})
-	}
-}
-
-func TestTransformMedia(t *testing.T) {
-	tests := []struct {
-		name        string
-		mediaPath   string
-		params      url.Values
-		headers     http.Header
-		wantStatus  int
-		wantCT      string
-		checkImage  func(t *testing.T, img image.Image, format string)
-		checkHeader func(t *testing.T, h http.Header)
-	}{
-		{
-			name:       "raw passthrough",
-			mediaPath:  "test.png",
-			params:     url.Values{"raw": []string{"true"}, "outputFormat": []string{"png"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/png",
-			checkImage: func(t *testing.T, img image.Image, format string) {
-				if format != "png" {
-					t.Errorf("expected png format, got %q", format)
-				}
-				if b := img.Bounds(); b.Dx() != 400 || b.Dy() != 300 {
-					t.Errorf("expected 400x300, got %dx%d", b.Dx(), b.Dy())
-				}
-			},
-		},
-		{
-			name:       "resize by width",
-			mediaPath:  "test.png",
-			params:     url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"png"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/png",
-			checkImage: func(t *testing.T, img image.Image, _ string) {
-				// 400x300 → width=200 preserves aspect ratio → 200x150
-				if b := img.Bounds(); b.Dx() != 200 || b.Dy() != 150 {
-					t.Errorf("expected 200x150, got %dx%d", b.Dx(), b.Dy())
-				}
-			},
-		},
-		{
-			name:       "resize by height",
-			mediaPath:  "test.png",
-			params:     url.Values{"resize.height": []string{"150"}, "outputFormat": []string{"png"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/png",
-			checkImage: func(t *testing.T, img image.Image, _ string) {
-				// 400x300 → height=150 preserves aspect ratio → 200x150
-				if b := img.Bounds(); b.Dx() != 200 || b.Dy() != 150 {
-					t.Errorf("expected 200x150, got %dx%d", b.Dx(), b.Dy())
-				}
-			},
-		},
-		{
-			name:       "convert to jpeg",
-			mediaPath:  "test.png",
-			params:     url.Values{"outputFormat": []string{"jpeg"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/jpeg",
-		},
-		{
-			name:       "convert to webp",
-			mediaPath:  "test.png",
-			params:     url.Values{"outputFormat": []string{"webp"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/webp",
-		},
-		{
-			name:       "resize and convert",
-			mediaPath:  "test.png",
-			params:     url.Values{"resize.width": []string{"100"}, "outputFormat": []string{"jpeg"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/jpeg",
-			checkImage: func(t *testing.T, img image.Image, _ string) {
-				if img.Bounds().Dx() != 100 {
-					t.Errorf("expected width 100, got %d", img.Bounds().Dx())
-				}
-			},
-		},
-		{
-			name:       "content negotiation webp",
-			mediaPath:  "test.png",
-			headers:    http.Header{"Accept": []string{"image/webp,image/*,*/*"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/webp",
-			checkHeader: func(t *testing.T, h http.Header) {
-				if v := h.Get("Vary"); v != "Accept" {
-					t.Errorf("expected Vary: Accept, got %q", v)
-				}
-				if etag := h.Get("ETag"); etag == "" {
-					t.Error("expected non-empty ETag header")
-				}
-			},
-		},
-		{
-			name:       "jpeg source",
-			mediaPath:  "test.jpg",
-			params:     url.Values{"resize.width": []string{"200"}, "outputFormat": []string{"jpeg"}},
-			wantStatus: http.StatusOK,
-			wantCT:     "image/jpeg",
-		},
-		{
-			name:       "cache-control header",
-			mediaPath:  "test.png",
-			params:     url.Values{"outputFormat": []string{"png"}},
-			wantStatus: http.StatusOK,
-			checkHeader: func(t *testing.T, h http.Header) {
-				if cc := h.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
-					t.Errorf("unexpected Cache-Control: %q", cc)
-				}
-			},
-		},
-		{
-			name:       "invalid signature",
-			mediaPath:  "",                             // handled inline below via wantStatus
-			wantStatus: http.StatusInternalServerError, // sentinel; handled specially
-		},
-		{
-			name:       "not found",
-			mediaPath:  "notfound.png",
-			params:     url.Values{"outputFormat": []string{"png"}},
-			wantStatus: http.StatusInternalServerError,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var resp *http.Response
-			if tc.name == "invalid signature" {
-				u := fmt.Sprintf("%s/%s/media/test.png?outputFormat=png", testServerURL, "invalidsignaturehere=")
-				var err error
-				resp, err = http.Get(u)
-				if err != nil {
-					t.Fatalf("request failed: %v", err)
-				}
-				defer resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					t.Error("expected non-200 status for invalid signature, got 200")
-				}
-				return
-			}
-
-			resp = doRequest(t, "media", tc.mediaPath, tc.params, tc.headers)
-			defer resp.Body.Close()
-
-			if resp.StatusCode != tc.wantStatus {
-				body, _ := io.ReadAll(resp.Body)
-				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, resp.StatusCode, body)
-			}
-			if tc.wantStatus != http.StatusOK {
-				return
-			}
-			if tc.wantCT != "" {
-				if ct := resp.Header.Get("Content-Type"); ct != tc.wantCT {
-					t.Errorf("expected Content-Type %q, got %q", tc.wantCT, ct)
-				}
-			}
-			if tc.checkHeader != nil {
-				tc.checkHeader(t, resp.Header)
-			}
-			if tc.checkImage != nil {
-				body, err := io.ReadAll(resp.Body)
-				if err != nil {
-					t.Fatalf("failed to read response body: %v", err)
-				}
-				img, format, err := image.Decode(bytes.NewReader(body))
-				if err != nil {
-					t.Fatalf("failed to decode response image: %v", err)
-				}
-				tc.checkImage(t, img, format)
-			}
-		})
-	}
-}
-
-// --- helpers ---
-
-// doRequest constructs a properly signed request to the media proxy and returns the response.
-func doRequest(t *testing.T, requestType, mediaPath string, queryParams url.Values, headers http.Header) *http.Response {
-	t.Helper()
-	rawQuery := queryParams.Encode()
-	sig := signRequest(testSecret, requestType, mediaPath, rawQuery)
-
-	u := fmt.Sprintf("%s/%s/%s/%s", testServerURL, sig, requestType, mediaPath)
-	if rawQuery != "" {
-		u += "?" + rawQuery
-	}
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, u, nil)
+	// 1. Transform named FS source + L1 hit + L2 backfill after L1 clear
+	u1 := acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=160,h=160,fit=cover,fp=0.2x0.8,f=webp")
+	r1, err := http.Get(u1)
 	if err != nil {
-		t.Fatalf("failed to create request: %v", err)
+		t.Fatal(err)
 	}
-	for k, vs := range headers {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
+	b1, _ := io.ReadAll(r1.Body)
+	_ = r1.Body.Close()
+	if r1.StatusCode != 200 || r1.Header.Get("X-Cache") != "MISS" || r1.Header.Get("Content-Type") != "image/webp" || len(b1) == 0 {
+		t.Fatalf("unexpected u1 response: status=%d xcache=%q ct=%q len=%d", r1.StatusCode, r1.Header.Get("X-Cache"), r1.Header.Get("Content-Type"), len(b1))
 	}
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("request to %s failed: %v", u, err)
-	}
-	return resp
-}
-
-// signRequest computes HMAC-SHA256 over "<requestType>/<mediaPath>[?<rawQuery>]".
-func signRequest(secret, requestType, mediaPath, rawQuery string) string {
-	path := requestType + "/" + mediaPath
-	if rawQuery != "" {
-		path = path + "?" + rawQuery
-	}
-	h := hmac.New(sha256.New, []byte(secret))
-	h.Write([]byte(path))
-	return base64.URLEncoding.EncodeToString(h.Sum(nil))
-}
-
-// getFreePort asks the OS for a free TCP port.
-func getFreePort() (int, error) {
-	l, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
-}
-
-// waitForServer polls the server until it responds or the timeout is reached.
-func waitForServer(baseURL string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 500 * time.Millisecond}
+	// Wait for L2 async upload, delete L1 derived, verify L2_HIT
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(baseURL + "/healthz")
-		if err == nil {
-			resp.Body.Close()
-			return nil
+		l2Mock.mu.Lock()
+		n := len(l2Mock.objs)
+		l2Mock.mu.Unlock()
+		if n > 0 {
+			break
 		}
-		// A connection-refused error means not ready; any actual HTTP response means ready.
-		// chi returns 404 for unknown routes, which is still a valid server response.
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	return fmt.Errorf("server at %s did not become ready within %v", baseURL, timeout)
-}
+	_, _ = l1Der.DeletePrefix(context.Background(), "acme/")
+	r2, err := http.Get(u1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r2.Body.Close()
+	if r2.StatusCode != 200 || r2.Header.Get("X-Cache") != "L2_HIT" {
+		t.Fatalf("expected L2_HIT after clearing L1 derived, got status=%d xcache=%q", r2.StatusCode, r2.Header.Get("X-Cache"))
+	}
 
-// createTestPNG creates an in-memory PNG image of the given dimensions.
-func createTestPNG(width, height int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			img.Set(x, y, color.RGBA{
-				R: uint8(x * 255 / width),
-				G: uint8(y * 255 / height),
-				B: 100,
-				A: 255,
-			})
-		}
+	// 2. Smart auto-format fallback on Accept: */* (opaque->jpeg, alpha->png)
+	reqOpaque, _ := http.NewRequest("GET", acmeClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=100,f=auto"), nil)
+	reqOpaque.Header.Set("Accept", "*/*")
+	respOp, _ := http.DefaultClient.Do(reqOpaque)
+	_ = respOp.Body.Close()
+	if respOp.Header.Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected jpeg fallback for opaque image, got %q", respOp.Header.Get("Content-Type"))
 	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		panic(fmt.Sprintf("failed to encode test PNG: %v", err))
-	}
-	return buf.Bytes()
-}
 
-// createTestJPEG creates an in-memory JPEG image of the given dimensions.
-func createTestJPEG(width, height int) []byte {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			img.Set(x, y, color.RGBA{
-				R: 100,
-				G: uint8(x * 255 / width),
-				B: uint8(y * 255 / height),
-				A: 255,
-			})
-		}
+	reqAlpha, _ := http.NewRequest("GET", acmeClient.TransformURL(mediaproxy.NamedSource("cms", "alpha.png"), "w=100,f=auto"), nil)
+	reqAlpha.Header.Set("Accept", "*/*")
+	respAl, _ := http.DefaultClient.Do(reqAlpha)
+	_ = respAl.Body.Close()
+	if respAl.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("expected png fallback for alpha image, got %q", respAl.Header.Get("Content-Type"))
 	}
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, nil); err != nil {
-		panic(fmt.Sprintf("failed to encode test JPEG: %v", err))
+
+	// 3. Dynamic URL (/u/ and /plain/) + metadata
+	dynMeta := acmeClient.MetaURL(mediaproxy.DynamicURL(upstream.URL+"/photo.jpg"), "thumbhash,blurhash,potatowebp,palette")
+	rMeta, err := http.Get(dynMeta)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return buf.Bytes()
+	var mr processor.MetadataResult
+	_ = json.NewDecoder(rMeta.Body).Decode(&mr)
+	_ = rMeta.Body.Close()
+	if rMeta.StatusCode != 200 || mr.Width != 400 || mr.Height != 300 || mr.Thumbhash == "" || mr.Blurhash == "" || mr.PotatoWebp == "" || len(mr.Palette) == 0 {
+		t.Fatalf("unexpected dynamic metadata: status=%d mr=%+v", rMeta.StatusCode, mr)
+	}
+
+	// 4. Tenant ACL isolation: beta:v1 cannot access acme-only "uploads"
+	rBeta, _ := http.Get(betaClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100"))
+	_ = rBeta.Body.Close()
+	if rBeta.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for beta accessing acme-only source, got %d", rBeta.StatusCode)
+	}
+
+	// 5. Expired URL rejected
+	rExp, _ := http.Get(acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100,exp=1000"))
+	_ = rExp.Body.Close()
+	if rExp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for expired URL, got %d", rExp.StatusCode)
+	}
+
+	// 6. Warm endpoint
+	warmReq, _ := http.NewRequest("POST", admin.URL+"/admin/v1/warm", bytes.NewBufferString(`{"tenant_key":"acme:v1","source":"s/uploads/hero.jpg","ops":["w=64,f=webp"]}`))
+	warmReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rWarm, err := http.DefaultClient.Do(warmReq)
+	if err != nil || rWarm.StatusCode != http.StatusAccepted {
+		t.Fatalf("warm failed: %v %v", rWarm, err)
+	}
+	_ = rWarm.Body.Close()
+
+	// 7. Live config reload revoking acme:v1
+	writeCfg(`"acme:v1"`)
+	relReq, _ := http.NewRequest("POST", admin.URL+"/admin/v1/reload", nil)
+	relReq.Header.Set("Authorization", "Bearer "+adminToken)
+	rRel, err := http.DefaultClient.Do(relReq)
+	if err != nil || rRel.StatusCode != 200 {
+		t.Fatalf("reload failed: %v %v", rRel, err)
+	}
+	_ = rRel.Body.Close()
+
+	rRevoked, _ := http.Get(u1)
+	_ = rRevoked.Body.Close()
+	if rRevoked.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 immediately after revoking acme:v1 via reload, got %d", rRevoked.StatusCode)
+	}
 }

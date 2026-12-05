@@ -1,4 +1,4 @@
-package mediaprocessor
+package processor
 
 import (
 	"github.com/davidbyttow/govips/v2/vips"
@@ -9,8 +9,7 @@ func NewVipsPrometheusCollector() prometheus.Collector {
 	return &VipsPrometheusCollector{}
 }
 
-type VipsPrometheusCollector struct {
-}
+type VipsPrometheusCollector struct{}
 
 func (c *VipsPrometheusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- prometheus.NewDesc("vips_stats", "Vips stats", []string{"type", "name"}, nil)
@@ -30,22 +29,22 @@ func (c *VipsPrometheusCollector) Collect(ch chan<- prometheus.Metric) {
 	memoryStats := vips.MemoryStats{}
 	vips.ReadVipsMemStats(&memoryStats)
 	ch <- prometheus.MustNewConstMetric(
-		prometheus.NewDesc("media_proxy_vips_memory_bytes", "", nil, nil),
+		prometheus.NewDesc("media_proxy_vips_memory_bytes", "Current libvips tracked memory bytes", nil, nil),
 		prometheus.GaugeValue,
 		float64(memoryStats.Mem),
 	)
 	ch <- prometheus.MustNewConstMetric(
-		prometheus.NewDesc("media_proxy_vips_memory_highwater_bytes", "", nil, nil),
+		prometheus.NewDesc("media_proxy_vips_memory_highwater_bytes", "Peak libvips tracked memory bytes", nil, nil),
 		prometheus.GaugeValue,
 		float64(memoryStats.MemHigh),
 	)
 	ch <- prometheus.MustNewConstMetric(
-		prometheus.NewDesc("media_proxy_vips_memory_allocs", "", nil, nil),
+		prometheus.NewDesc("media_proxy_vips_memory_allocs", "Active libvips allocations", nil, nil),
 		prometheus.GaugeValue,
 		float64(memoryStats.Allocs),
 	)
 	ch <- prometheus.MustNewConstMetric(
-		prometheus.NewDesc("media_proxy_vips_memory_files", "", nil, nil),
+		prometheus.NewDesc("media_proxy_vips_memory_files", "Open libvips tracked files", nil, nil),
 		prometheus.GaugeValue,
 		float64(memoryStats.Files),
 	)

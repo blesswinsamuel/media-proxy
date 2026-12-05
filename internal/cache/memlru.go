@@ -2,6 +2,7 @@ package cache
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 )
 
@@ -93,6 +94,23 @@ func (m *MemLRU) Delete(key string) {
 	if elem, ok := m.items[key]; ok {
 		m.removeElement(elem)
 	}
+}
+
+// DeletePrefix removes all keys starting with prefix and returns how many were removed.
+func (m *MemLRU) DeletePrefix(prefix string) int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	for k, elem := range m.items {
+		if strings.HasPrefix(k, prefix) {
+			m.removeElement(elem)
+			removed++
+		}
+	}
+	return removed
 }
 
 func (m *MemLRU) removeElement(elem *list.Element) {

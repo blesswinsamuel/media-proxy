@@ -1,158 +1,236 @@
 package main
 
 import (
+	"context"
+	"encoding/base64"
+	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 
+	"github.com/blesswinsamuel/media-proxy/internal/auth"
 	"github.com/blesswinsamuel/media-proxy/internal/cache"
 	"github.com/blesswinsamuel/media-proxy/internal/config"
-	"github.com/blesswinsamuel/media-proxy/internal/loader"
-	"github.com/blesswinsamuel/media-proxy/internal/mediaprocessor"
+	"github.com/blesswinsamuel/media-proxy/internal/processor"
 	"github.com/blesswinsamuel/media-proxy/internal/server"
 	"github.com/davidbyttow/govips/v2/vips"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 )
 
-// NewLogger creates a new logger based on the current configuration
-func NewLogger(logLevel string) zerolog.Logger {
-	// Setup logger
-	log := zerolog.New(os.Stderr).With().Timestamp().Logger()
-	ll, err := zerolog.ParseLevel(logLevel)
-	if err != nil {
-		ll = zerolog.DebugLevel
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "serve":
+			runServe(args[1:])
+			return
+		case "keygen":
+			runKeygen(args[1:])
+			return
+		case "sign":
+			runSign(args[1:])
+			return
+		case "help", "-h", "--help":
+			printUsage()
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", args[0])
+			printUsage()
+			os.Exit(2)
+		}
 	}
-	return log.With().Logger().Level(ll)
+	runServe(args)
 }
 
-func main() {
-	config, err := config.ParseConfig(nil)
+func printUsage() {
+	fmt.Fprintln(os.Stderr, `media-proxy v2
+
+Usage:
+  media-proxy [serve] --config config.yaml
+  media-proxy keygen --config config.yaml --tenant <name> [--version v1]
+  media-proxy sign --secret <tenant_secret> --tenant-key <acme:v1> --ops <w=400,f=auto> --source <s/src/path | https://...>`)
+}
+
+func defaultConfigPath() string {
+	if p := os.Getenv("CONFIG"); p != "" {
+		return p
+	}
+	return "config.yaml"
+}
+
+func newLogger(level string) zerolog.Logger {
+	ll, err := zerolog.ParseLevel(level)
 	if err != nil {
-		log := NewLogger(zerolog.DebugLevel.String())
-		log.Fatal().Err(err).Msg("failed to parse config")
+		ll = zerolog.InfoLevel
+	}
+	return zerolog.New(os.Stderr).With().Timestamp().Logger().Level(ll)
+}
+
+func runServe(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to YAML config file")
+	_ = fs.Parse(args)
+
+	store, err := config.NewStore(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load config %q: %v\n", *cfgPath, err)
+		os.Exit(1)
+	}
+	cfg := store.Get()
+	logger := newLogger(cfg.Server.LogLevel)
+
+	if cfg.Processing.GoMemLimit > 0 {
+		debug.SetMemoryLimit(int64(cfg.Processing.GoMemLimit))
+		logger.Info().Int64("bytes", int64(cfg.Processing.GoMemLimit)).Msg("Go soft memory limit configured")
 	}
 
-	// Setup logger
-	log := NewLogger(config.LogLevel)
-
-	// Perform config validation
-	config.Validate()
-
-	// Set up libvips concurrency level
-	if limit, err := config.MemLimitBytes(); err != nil {
-		log.Warn().Err(err).Msg("failed to parse go-mem-limit, ignoring")
-	} else if limit > 0 {
-		debug.SetMemoryLimit(limit)
-		log.Info().Msgf("Go soft memory limit set to %d bytes", limit)
-	}
-	log.Info().Int("concurrency", config.VipsConcurrency).Msg("Setting libvips concurrency level")
-	debugEnabled := config.LogLevel == "debug" || config.LogLevel == "trace"
-	vips.LoggingSettings(func(messageDomain string, messageLevel vips.LogLevel, message string) {
-		var messageLevelDescription string
-		switch messageLevel {
-		case vips.LogLevelError:
-			messageLevelDescription = "error"
-		case vips.LogLevelCritical:
-			messageLevelDescription = "critical"
-		case vips.LogLevelWarning:
-			messageLevelDescription = "warning"
-		case vips.LogLevelMessage:
-			messageLevelDescription = "message"
-		case vips.LogLevelInfo:
-			messageLevelDescription = "info"
-		case vips.LogLevelDebug:
-			messageLevelDescription = "debug"
-		}
-		log.Debug().Str("domain", messageDomain).Str("level", messageLevelDescription).Msg(message)
+	debugEnabled := cfg.Server.LogLevel == "debug" || cfg.Server.LogLevel == "trace"
+	vips.LoggingSettings(func(domain string, lvl vips.LogLevel, msg string) {
+		logger.Debug().Str("domain", domain).Int("level", int(lvl)).Msg(msg)
 	}, vips.LogLevelWarning)
 	vips.Startup(&vips.Config{
-		// https://www.libvips.org/API/current/VipsOperation.html#vips-concurrency-set
-		ConcurrencyLevel: config.VipsConcurrency,
-		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-files
-		MaxCacheFiles: 0,
-		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max-mem
-		MaxCacheMem: 0,
-		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-max
-		MaxCacheSize: 0,
-		// https://www.libvips.org/API/current/libvips-vips.html#vips-leak-set
-		ReportLeaks: debugEnabled,
-		// https://www.libvips.org/API/current/VipsOperation.html#vips-cache-set-trace
-		// CacheTrace       :
-		CollectStats: debugEnabled,
+		ConcurrencyLevel: cfg.Processing.VipsConcurrency,
+		MaxCacheFiles:    0,
+		MaxCacheMem:      0,
+		MaxCacheSize:     0,
+		ReportLeaks:      debugEnabled,
+		CollectStats:     debugEnabled,
 	})
 	defer vips.Shutdown()
 
-	prometheus.MustRegister(mediaprocessor.NewVipsPrometheusCollector())
+	prometheus.MustRegister(processor.NewVipsPrometheusCollector())
 
-	maxCacheSize, err := config.MaxCacheSizeBytes()
-	if err != nil {
-		log.Warn().Err(err).Msg("failed to parse cache-max-size, ignoring")
-		maxCacheSize = 0
-	}
-	metadataMemCacheSize, err := config.MetadataMemCacheSizeBytes()
-	if err != nil {
-		log.Warn().Err(err).Msg("failed to parse metadata-mem-cache-size, ignoring")
-		metadataMemCacheSize = 0
-	}
-	cacheOptions := cache.FsCacheOptions{
-		TTL:           config.CacheTTL,
-		MaxSize:       maxCacheSize,
-		SweepInterval: config.CacheSweepInterval,
-		TouchInterval: config.CacheTouchInterval,
-	}
-
-	var loaderCache, metadataCache, resultCache cache.Cache
-	if config.EnableLoaderCache.Value {
-		loaderCache = cache.NewFsCache(filepath.Join(config.CacheDir, "original"), cacheOptions)
-	} else {
-		loaderCache = cache.NewNoopCache()
-	}
-	if config.EnableResultCache.Value {
-		metadataCache = cache.NewFsCache(filepath.Join(config.CacheDir, "metadata"), cacheOptions)
-		resultCache = cache.NewFsCache(filepath.Join(config.CacheDir, "result"), cacheOptions)
-	} else {
-		metadataCache = cache.NewNoopCache()
-		resultCache = cache.NewNoopCache()
-	}
-	defer func() {
-		for _, c := range []cache.Cache{loaderCache, metadataCache, resultCache} {
-			if s, ok := c.(interface{ Stop() }); ok {
-				s.Stop()
-			}
+	var origCache cache.Cache = cache.NewNoopCache()
+	var l1Derived cache.Cache = cache.NewNoopCache()
+	if cfg.Cache.L1.Enabled {
+		fsOpts := cache.FsCacheOptions{
+			TTL:           cfg.Cache.L1.TTL.Duration,
+			MaxSize:       int64(cfg.Cache.L1.MaxSize),
+			SweepInterval: cfg.Cache.L1.SweepInterval.Duration,
+			TouchInterval: cfg.Cache.L1.TouchInterval.Duration,
+			Registerer:    prometheus.DefaultRegisterer,
 		}
-	}()
+		origCache, err = cache.NewFsCache(filepath.Join(cfg.Cache.L1.Dir, "original"), fsOpts)
+		if err != nil {
+			logger.Fatal().Err(err).Msg("failed to initialize l1 original cache")
+		}
+		l1Derived, err = cache.NewFsCache(filepath.Join(cfg.Cache.L1.Dir, "derived"), fsOpts)
+		if err != nil {
+			logger.Fatal().Err(err).Msg("failed to initialize l1 derived cache")
+		}
+	}
 
-	mediaProcessor := mediaprocessor.NewMediaProcessor(mediaprocessor.MediaProcessorConfig{
-		AvifEffort:     config.AvifEffort,
-		AvifQuality:    config.AvifQuality,
-		MaxInputPixels: config.MaxInputPixels,
-		StripMetadata:  config.StripMetadata.Value,
+	var l2Cache *cache.S3Cache
+	ctx := context.Background()
+	if cfg.Cache.L2.Enabled {
+		l2Cache, err = cache.NewS3Cache(ctx, cfg.Cache.L2, nil)
+		if err != nil {
+			logger.Fatal().Err(err).Msg("failed to initialize l2 s3 cache")
+		}
+	}
+
+	srv, err := server.New(ctx, server.Options{
+		ConfigStore:  store,
+		OrigCache:    origCache,
+		DerivedCache: cache.NewTieredCache(l1Derived, l2Cache),
+		Logger:       logger,
 	})
-	loader := loader.NewHTTPLoader(config.BaseURL)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("failed to initialize server")
+	}
+	if err := srv.Start(); err != nil {
+		logger.Fatal().Err(err).Msg("failed to start server")
+	}
 
-	server := server.NewServer(server.ServerConfig{
-		Host:                 config.Host,
-		Port:                 config.Port,
-		MetricsPort:          config.MetricsPort,
-		Secret:               config.Secret,
-		EnableUnsafe:         bool(config.EnableUnsafe.Value),
-		Concurrency:          config.Concurrency,
-		RevalidationTTL:      config.RevalidationTTL,
-		StaleWhileRevalidate: config.StaleWhileRevalidate.Value,
-		AsyncAvif:            config.AsyncAvif.Value,
-		MetadataMemCacheSize: metadataMemCacheSize,
-	}, mediaProcessor, loader, loaderCache, metadataCache, resultCache)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	for sig := range sigCh {
+		if sig == syscall.SIGHUP {
+			if err := srv.Reload(ctx); err != nil {
+				logger.Error().Err(err).Msg("SIGHUP config reload failed")
+			}
+			continue
+		}
+		logger.Info().Str("signal", sig.String()).Msg("shutting down")
+		srv.Stop()
+		return
+	}
+}
 
-	// Start the server
-	server.Start()
+func runKeygen(args []string) {
+	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to YAML config file")
+	masterFlag := fs.String("master-secret", "", "master secret (overrides --config)")
+	saltFlag := fs.String("salt", "media-proxy-v2", "HKDF salt (used with --master-secret)")
+	tenant := fs.String("tenant", "", "tenant identifier (lowercase alphanumeric, - or _)")
+	version := fs.String("version", "v1", "key version suffix (optional)")
+	_ = fs.Parse(args)
 
-	// graceful shutdown
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
-	log.Info().Msg("Shutting down...")
-	server.Stop()
+	if *tenant == "" {
+		fmt.Fprintln(os.Stderr, "--tenant is required")
+		os.Exit(2)
+	}
+
+	var masterSecret, salt string
+	if *masterFlag != "" {
+		masterSecret = *masterFlag
+		salt = *saltFlag
+	} else {
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to load config %q: %v\n", *cfgPath, err)
+			os.Exit(1)
+		}
+		if len(cfg.Auth.MasterSecrets) == 0 {
+			fmt.Fprintln(os.Stderr, "auth.master_secrets is empty in config")
+			os.Exit(1)
+		}
+		masterSecret = cfg.Auth.MasterSecrets[0]
+		salt = cfg.Auth.Salt
+	}
+
+	tenantKey := *tenant
+	if *version != "" {
+		tenantKey = *tenant + ":" + *version
+	}
+	secret, err := auth.DeriveTenantSecret([]byte(masterSecret), salt, tenantKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to derive secret: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Tenant Key:     %s\n", tenantKey)
+	fmt.Printf("Signing Secret: %s\n", auth.FormatSecret(secret))
+}
+
+func runSign(args []string) {
+	fs := flag.NewFlagSet("sign", flag.ExitOnError)
+	secretStr := fs.String("secret", "", "base64url tenant signing secret (from keygen)")
+	tenantKey := fs.String("tenant-key", "", "tenant key, e.g. acme:v1")
+	ops := fs.String("ops", "w=400,f=auto", "transform directives, raw, or meta/<ops>")
+	source := fs.String("source", "", "source path (s/src/path) or http(s):// URL (auto-encoded to u/<b64>)")
+	_ = fs.Parse(args)
+
+	if *secretStr == "" || *tenantKey == "" || *source == "" {
+		fmt.Fprintln(os.Stderr, "--secret, --tenant-key, and --source are required")
+		os.Exit(2)
+	}
+	secret, err := auth.DecodeSecret(*secretStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid --secret: %v\n", err)
+		os.Exit(1)
+	}
+
+	srcPart := strings.TrimPrefix(*source, "/")
+	if strings.HasPrefix(srcPart, "http://") || strings.HasPrefix(srcPart, "https://") {
+		srcPart = "u/" + base64.RawURLEncoding.EncodeToString([]byte(srcPart))
+	}
+	rest := strings.Trim(*ops, "/") + "/" + srcPart
+	sig := auth.Sign(secret, *tenantKey, rest)
+	fmt.Printf("/%s/%s/%s\n", *tenantKey, sig, rest)
 }

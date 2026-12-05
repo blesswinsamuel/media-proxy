@@ -1,7 +1,9 @@
 package cache
 
 import (
-	"io"
+	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,31 +21,28 @@ const (
 )
 
 type FsCacheOptions struct {
-	// TTL is the maximum age of an entry before it is evicted. 0 = no TTL.
-	TTL time.Duration
-	// MaxSize is the maximum total size of data files in the cache. When
-	// exceeded, oldest-modified entries are evicted first. 0 = unlimited.
-	MaxSize int64
-	// SweepInterval is how often the background sweeper runs. 0 = default 1m.
+	TTL           time.Duration
+	MaxSize       int64
 	SweepInterval time.Duration
-	// TouchInterval is the minimum age of an entry's mtime before a read
-	// refreshes it via os.Chtimes. 0 = default 30m (clamped to TTL/4 when TTL > 0).
 	TouchInterval time.Duration
+	Registerer    prometheus.Registerer
 }
 
+// FsCache is a local NVMe/disk LRU+TTL cache with sharded namespaces and sidecar metadata.
 type FsCache struct {
-	cachePath string
-	options   FsCacheOptions
+	root    string
+	options FsCacheOptions
 
 	size  atomic.Int64
 	count atomic.Int64
 
 	stopCh chan struct{}
+	doneCh chan struct{}
 }
 
-func NewFsCache(cachePath string, options FsCacheOptions) Cache {
+func NewFsCache(root string, options FsCacheOptions) (*FsCache, error) {
 	if options.SweepInterval <= 0 {
-		options.SweepInterval = time.Minute
+		options.SweepInterval = 5 * time.Minute
 	}
 	if options.TouchInterval <= 0 {
 		options.TouchInterval = 30 * time.Minute
@@ -51,15 +50,32 @@ func NewFsCache(cachePath string, options FsCacheOptions) Cache {
 	if options.TTL > 0 && options.TTL/4 < options.TouchInterval {
 		options.TouchInterval = options.TTL / 4
 	}
-	cache := &FsCache{cachePath: cachePath, options: options, stopCh: make(chan struct{})}
-	registerGauge(cachePath, "media_proxy_cache_fs_size_bytes", func() float64 { return float64(cache.size.Load()) })
-	registerGauge(cachePath, "media_proxy_cache_fs_files_count", func() float64 { return float64(cache.count.Load()) })
-	go cache.sweepLoop()
-	return cache
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(abs, 0755); err != nil {
+		return nil, err
+	}
+
+	c := &FsCache{
+		root:    abs,
+		options: options,
+		stopCh:  make(chan struct{}),
+		doneCh:  make(chan struct{}),
+	}
+
+	if options.Registerer != nil {
+		registerFsGauge(options.Registerer, abs, "media_proxy_cache_l1_size_bytes", func() float64 { return float64(c.size.Load()) })
+		registerFsGauge(options.Registerer, abs, "media_proxy_cache_l1_files_count", func() float64 { return float64(c.count.Load()) })
+	}
+
+	go c.sweepLoop()
+	return c, nil
 }
 
-func registerGauge(cachePath, name string, fn func() float64) {
-	if err := prometheus.Register(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+func registerFsGauge(reg prometheus.Registerer, cachePath, name string, fn func() float64) {
+	if err := reg.Register(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name:        name,
 		ConstLabels: prometheus.Labels{"cache_path": cachePath},
 	}, fn)); err != nil {
@@ -67,84 +83,90 @@ func registerGauge(cachePath, name string, fn func() float64) {
 	}
 }
 
-// Stop terminates the background sweeper.
-func (c *FsCache) Stop() {
+func (c *FsCache) Close() error {
 	select {
 	case <-c.stopCh:
 	default:
 		close(c.stopCh)
 	}
+	<-c.doneCh
+	return nil
 }
 
-// path returns the sharded file path for a key: <cachePath>/<aa>/<key>
-func (c *FsCache) path(key string) string {
-	prefix := key
-	if len(prefix) > shardPrefixLen {
-		prefix = prefix[:shardPrefixLen]
+// Ping checks that the L1 directory is writable.
+func (c *FsCache) Ping() error {
+	f, err := os.CreateTemp(c.root, ".ready-*")
+	if err != nil {
+		return err
 	}
-	return filepath.Join(c.cachePath, prefix, key)
+	name := f.Name()
+	_ = f.Close()
+	return os.Remove(name)
 }
 
-func (c *FsCache) open(key string) (*os.File, error) {
-	file, err := os.Open(c.path(key))
+// path maps "ns1/ns2/<leaf>" -> "<root>/ns1/ns2/<leaf[:2]>/<leaf>".
+func (c *FsCache) path(key string) (string, error) {
+	clean := strings.TrimPrefix(filepath.ToSlash(key), "/")
+	if clean == "" || strings.Contains(clean, "..") {
+		return "", fmt.Errorf("invalid cache key %q", key)
+	}
+	dirPart := ""
+	leaf := clean
+	if idx := strings.LastIndexByte(clean, '/'); idx >= 0 {
+		dirPart = clean[:idx]
+		leaf = clean[idx+1:]
+	}
+	if leaf == "" {
+		return "", fmt.Errorf("invalid cache key %q", key)
+	}
+	shard := leaf
+	if len(shard) > shardPrefixLen {
+		shard = shard[:shardPrefixLen]
+	}
+	parts := []string{c.root}
+	if dirPart != "" {
+		parts = append(parts, filepath.FromSlash(dirPart))
+	}
+	parts = append(parts, shard, leaf)
+	return filepath.Join(parts...), nil
+}
+
+func (c *FsCache) Open(ctx context.Context, key string) (*Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, err := c.path(key)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(p)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, ErrNotFound
 		}
 		return nil, err
 	}
-	return file, nil
-}
-
-// Get gets the file from local filesystem
-func (c *FsCache) Get(key string) ([]byte, error) {
-	file, err := c.open(key)
+	info, err := f.Stat()
 	if err != nil {
+		f.Close()
 		return nil, err
 	}
-	if file == nil {
-		return nil, nil
-	}
-	defer file.Close()
-	if info, err := file.Stat(); err == nil {
-		c.touchIfStale(c.path(key), info.ModTime())
-	}
-	return ReadAllPooled(file)
-}
-
-// GetStream returns an open file handle for the cached entry, or nil if the
-// entry does not exist. Reading is streamed; no full-buffer allocation.
-func (c *FsCache) GetStream(key string) (ReadSeekCloserAt, error) {
-	file, err := c.open(key)
-	if err != nil {
-		return nil, err
-	}
-	if file == nil {
-		return nil, nil
-	}
-	if info, err := file.Stat(); err == nil {
-		c.touchIfStale(c.path(key), info.ModTime())
-	}
-	return file, nil
-}
-
-// GetPath returns the filesystem path for an existing entry, or "" if not
-// found, refreshing its mtime when stale.
-func (c *FsCache) GetPath(key string) (string, error) {
-	p := c.path(key)
-	info, err := os.Stat(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", err
+	if info.Size() == 0 {
+		f.Close()
+		return nil, ErrNotFound
 	}
 	c.touchIfStale(p, info.ModTime())
-	return p, nil
+
+	meta, _ := c.readMetaFile(p + metaSuffix)
+	meta.Size = info.Size()
+	meta.ModTime = info.ModTime()
+	return &Entry{
+		Body:     f,
+		Meta:     meta,
+		FilePath: p,
+	}, nil
 }
 
-// touchIfStale bumps the entry's mtime only once it has aged past TouchInterval,
-// avoiding synchronous write IOPS on hot cache hits.
 func (c *FsCache) touchIfStale(filePath string, modTime time.Time) {
 	if time.Since(modTime) >= c.options.TouchInterval {
 		now := time.Now()
@@ -152,157 +174,231 @@ func (c *FsCache) touchIfStale(filePath string, modTime time.Time) {
 	}
 }
 
-// Put puts a file into the filesystem cache
-func (c *FsCache) Put(key string, data []byte) error {
-	return c.PutStream(key, func(w io.Writer) error {
-		_, err := w.Write(data)
-		return err
-	})
-}
-
-// PutStream atomically writes streamed data into the cache. The writer
-// function receives a file writer and must write the full entry.
-func (c *FsCache) PutStream(key string, write func(w io.Writer) error) error {
-	fw, err := c.NewWriter(key)
+func (c *FsCache) Put(ctx context.Context, key string, data []byte, meta EntryMeta) error {
+	w, err := c.NewWriter(ctx, key, meta)
 	if err != nil {
 		return err
 	}
-	if err := write(fw); err != nil {
-		fw.(*cacheFileWriter).abort()
+	if _, err := w.Write(data); err != nil {
+		w.Discard()
 		return err
 	}
-	return fw.Close()
+	return w.Close()
 }
 
-// StreamCache is implemented by caches that support streaming writes.
-type StreamCache interface {
-	// NewWriter returns a writer for a new cache entry. The entry becomes
-	// visible atomically when Close is called successfully.
-	NewWriter(key string) (io.WriteCloser, error)
+func (c *FsCache) NewWriter(ctx context.Context, key string, meta EntryMeta) (CommitWriter, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	destPath, err := c.path(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+		return nil, err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	return &fsWriter{
+		c:        c,
+		key:      key,
+		destPath: destPath,
+		file:     tmpFile,
+		tmpPath:  tmpFile.Name(),
+		meta:     meta,
+	}, nil
 }
 
-type cacheFileWriter struct {
-	c             *FsCache
-	destPath      string
-	file          *os.File
-	tmpPath       string
-	trackCounters bool
+type fsWriter struct {
+	c        *FsCache
+	key      string
+	destPath string
+	file     *os.File
+	tmpPath  string
+	meta     EntryMeta
+	closed   bool
 }
 
-func (w *cacheFileWriter) Write(p []byte) (int, error) {
+func (w *fsWriter) Write(p []byte) (int, error) {
 	return w.file.Write(p)
 }
 
-func (w *cacheFileWriter) Close() error {
+func (w *fsWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
 	if err := w.file.Close(); err != nil {
-		w.abort()
+		_ = os.Remove(w.tmpPath)
 		return err
 	}
 	if err := os.Rename(w.tmpPath, w.destPath); err != nil {
-		w.abort()
+		_ = os.Remove(w.tmpPath)
 		return err
 	}
-	if w.trackCounters {
-		if info, err := os.Stat(w.destPath); err == nil {
-			w.c.size.Add(info.Size())
-			w.c.count.Add(1)
-		}
+	if info, err := os.Stat(w.destPath); err == nil {
+		w.c.size.Add(info.Size())
+		w.c.count.Add(1)
+	}
+	if w.meta != (EntryMeta{}) {
+		_ = w.c.writeMetaFile(w.destPath+metaSuffix, w.meta)
 	}
 	return nil
 }
 
-func (w *cacheFileWriter) abort() {
-	w.file.Close()
-	os.Remove(w.tmpPath)
-}
-
-// Discard aborts the pending write and removes any partial data.
-func (w *cacheFileWriter) Discard() {
-	w.abort()
-}
-
-func (c *FsCache) newAtomicWriter(key, destPath string, trackCounters bool) (*cacheFileWriter, error) {
-	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
-		return nil, err
+func (w *fsWriter) Discard() {
+	if w.closed {
+		return
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".tmp-"+key+"-*")
+	w.closed = true
+	_ = w.file.Close()
+	_ = os.Remove(w.tmpPath)
+}
+
+func (c *FsCache) GetMeta(ctx context.Context, key string) (EntryMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return EntryMeta{}, err
+	}
+	p, err := c.path(key)
 	if err != nil {
-		return nil, err
+		return EntryMeta{}, err
 	}
-	return &cacheFileWriter{
-		c:             c,
-		destPath:      destPath,
-		file:          tmpFile,
-		tmpPath:       tmpFile.Name(),
-		trackCounters: trackCounters,
-	}, nil
+	return c.readMetaFile(p + metaSuffix)
 }
 
-// NewWriter returns a writer for a new cache entry. The entry becomes
-// visible atomically when Close is called successfully.
-func (c *FsCache) NewWriter(key string) (io.WriteCloser, error) {
-	return c.newAtomicWriter(key, c.path(key), true)
+func (c *FsCache) SetMeta(ctx context.Context, key string, meta EntryMeta) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := c.path(key)
+	if err != nil {
+		return err
+	}
+	return c.writeMetaFile(p+metaSuffix, meta)
 }
 
-// Exists checks if a file exists in the filesystem cache
-func (c *FsCache) Exists(key string) (bool, error) {
-	_, err := os.Stat(c.path(key))
+func (c *FsCache) readMetaFile(metaPath string) (EntryMeta, error) {
+	data, err := os.ReadFile(metaPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, nil
+			return EntryMeta{}, ErrNotFound
 		}
-		return false, err
+		return EntryMeta{}, err
 	}
-	return true, nil
+	var m EntryMeta
+	if err := json.Unmarshal(data, &m); err != nil {
+		return EntryMeta{}, err
+	}
+	return m, nil
 }
 
-// Delete removes the entry and its sidecar metadata from the cache.
-func (c *FsCache) Delete(key string) error {
-	filePath := c.path(key)
-	info, err := os.Stat(filePath)
+func (c *FsCache) writeMetaFile(metaPath string, meta EntryMeta) error {
+	if err := os.MkdirAll(filepath.Dir(metaPath), 0755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(metaPath), ".tmp-meta-*")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), metaPath); err != nil {
+		_ = os.Remove(tmp.Name())
+		return err
+	}
+	return nil
+}
+
+func (c *FsCache) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p, err := c.path(key)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(p)
 	if err != nil {
 		if os.IsNotExist(err) {
+			_ = os.Remove(p + metaSuffix)
 			return nil
 		}
 		return err
 	}
-	if err := os.Remove(filePath); err != nil {
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	c.size.Add(-info.Size())
 	c.count.Add(-1)
-	os.Remove(filePath + metaSuffix)
+	_ = os.Remove(p + metaSuffix)
 	return nil
 }
 
-// GetMeta returns the raw metadata bytes for a key, or nil if not present.
-func (c *FsCache) GetMeta(key string) ([]byte, error) {
-	file, err := os.Open(c.path(key) + metaSuffix)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+func (c *FsCache) DeletePrefix(ctx context.Context, prefix string) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	clean := strings.Trim(filepath.ToSlash(prefix), "/")
+	if strings.Contains(clean, "..") {
+		return 0, fmt.Errorf("invalid prefix %q", prefix)
+	}
+	target := c.root
+	if clean != "" {
+		target = filepath.Join(c.root, filepath.FromSlash(clean))
+	}
+	var removed int
+	if _, err := os.Stat(target); os.IsNotExist(err) {
+		return 0, nil
+	}
+	_ = filepath.WalkDir(target, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
 		}
-		return nil, err
+		name := d.Name()
+		if !strings.HasPrefix(name, ".tmp-") && filepath.Ext(name) != metaSuffix {
+			if info, err := d.Info(); err == nil {
+				c.size.Add(-info.Size())
+				c.count.Add(-1)
+			}
+			removed++
+		}
+		return nil
+	})
+	if clean == "" {
+		entries, err := os.ReadDir(c.root)
+		if err != nil {
+			return removed, err
+		}
+		for _, e := range entries {
+			if err := os.RemoveAll(filepath.Join(c.root, e.Name())); err != nil {
+				return removed, err
+			}
+		}
+		c.size.Store(0)
+		c.count.Store(0)
+		return removed, nil
 	}
-	defer file.Close()
-	return ReadAllPooled(file)
-}
-
-// SetMeta writes metadata bytes for a key without inflating data size/count counters.
-func (c *FsCache) SetMeta(key string, meta []byte) error {
-	fw, err := c.newAtomicWriter(key+metaSuffix, c.path(key)+metaSuffix, false)
-	if err != nil {
-		return err
+	if err := os.RemoveAll(target); err != nil {
+		return removed, err
 	}
-	if _, err := fw.Write(meta); err != nil {
-		fw.abort()
-		return err
-	}
-	return fw.Close()
+	return removed, nil
 }
 
 func (c *FsCache) sweepLoop() {
-	// Seed counters and enforce budgets immediately, then on an interval.
+	defer close(c.doneCh)
 	c.sweep()
 	ticker := time.NewTicker(c.options.SweepInterval)
 	defer ticker.Stop()
@@ -322,18 +418,15 @@ type sweepEntry struct {
 	size  int64
 }
 
-// sweep walks the cache directory: removes entries older than the TTL,
-// evicts oldest entries when over the size budget, and resyncs the
-// size/count counters.
 func (c *FsCache) sweep() {
-	start := time.Now()
 	var size, count int64
 	var entries []sweepEntry
-	cutoff := time.Time{}
+	var cutoff time.Time
 	if c.options.TTL > 0 {
 		cutoff = time.Now().Add(-c.options.TTL)
 	}
-	err := filepath.WalkDir(c.cachePath, func(path string, d os.DirEntry, err error) error {
+
+	err := filepath.WalkDir(c.root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -345,9 +438,8 @@ func (c *FsCache) sweep() {
 		}
 		name := d.Name()
 		if strings.HasPrefix(name, ".tmp-") {
-			// transient write-in-progress; also clean up stale temp files
 			if info, err := d.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
-				os.Remove(path)
+				_ = os.Remove(p)
 			}
 			return nil
 		}
@@ -355,34 +447,29 @@ func (c *FsCache) sweep() {
 		if err != nil {
 			return nil
 		}
-		// sidecar metadata: drop it if its data entry is gone
 		if filepath.Ext(name) == metaSuffix {
-			if _, err := os.Stat(path[:len(path)-len(metaSuffix)]); os.IsNotExist(err) {
-				os.Remove(path)
+			if _, err := os.Stat(strings.TrimSuffix(p, metaSuffix)); os.IsNotExist(err) {
+				_ = os.Remove(p)
 			}
+			return nil
+		}
+		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
+			_ = os.Remove(p)
+			_ = os.Remove(p + metaSuffix)
 			return nil
 		}
 		size += info.Size()
 		count++
-		if cutoff.IsZero() && c.options.MaxSize <= 0 {
-			return nil
-		}
-		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
-			os.Remove(path)
-			os.Remove(path + metaSuffix)
-			size -= info.Size()
-			count--
-			return nil
-		}
 		if c.options.MaxSize > 0 {
-			entries = append(entries, sweepEntry{path: path, mtime: info.ModTime(), size: info.Size()})
+			entries = append(entries, sweepEntry{path: p, mtime: info.ModTime(), size: info.Size()})
 		}
 		return nil
 	})
 	if err != nil && !os.IsNotExist(err) {
-		log.Warn().Err(err).Str("cache_path", c.cachePath).Msg("cache sweep walk failed")
+		log.Warn().Err(err).Str("cache_path", c.root).Msg("l1 cache sweep failed")
 		return
 	}
+
 	if c.options.MaxSize > 0 && size > c.options.MaxSize {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].mtime.Before(entries[j].mtime) })
 		for _, e := range entries {
@@ -390,14 +477,14 @@ func (c *FsCache) sweep() {
 				break
 			}
 			if err := os.Remove(e.path); err == nil {
-				os.Remove(e.path + metaSuffix)
+				_ = os.Remove(e.path + metaSuffix)
 				size -= e.size
 				count--
 			}
 		}
-		log.Debug().Str("cache_path", c.cachePath).Int64("size", size).Int64("max_size", c.options.MaxSize).Msg("cache size budget exceeded, evicted oldest entries")
 	}
 	c.size.Store(size)
 	c.count.Store(count)
-	log.Debug().Str("cache_path", c.cachePath).Int64("size", size).Int64("count", count).Dur("took", time.Since(start)).Msg("cache sweep completed")
 }
+
+var _ Cache = (*FsCache)(nil)

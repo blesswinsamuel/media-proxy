@@ -14,7 +14,6 @@ RUN go mod download
 
 COPY . .
 
-# https://gist.github.com/ryankurte/69a6ae74a60a0ea0b68e7f3ef43f44b2
 RUN if [ "${TARGETARCH}" = "arm64" ] ; then \
     export CC=aarch64-linux-gnu-gcc ; \
     export PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig ; \
@@ -38,3 +37,4 @@ ENV VIPS_DISC_THRESHOLD="10m"
 COPY --from=builder /app/media-proxy /go/bin/media-proxy
 
 ENTRYPOINT ["/go/bin/media-proxy"]
+CMD ["serve", "--config", "/etc/media-proxy/config.yaml"]

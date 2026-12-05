@@ -1,0 +1,114 @@
+# media-proxy v2 configuration
+# Any string value supports placeholder interpolation:
+#   ${ENV_VAR}             - required environment variable
+#   ${ENV_VAR:-default}    - environment variable with default fallback
+#   ${file:/path/to/file}  - read & trim secret from disk (recommended for production)
+
+server:
+  env: "${GO_ENV:-development}"
+  host: "0.0.0.0"
+  port: 8080
+  metrics_port: 8081
+  # Protects POST /admin/v1/{reload,purge,warm}. Leave empty to disable admin mutations.
+  admin_token: "${ADMIN_TOKEN:-}"
+  log_level: "info"
+  server_timing: true
+
+auth:
+  # Development only: allows /{tenant}/unsafe/... without a valid HMAC signature.
+  allow_unsafe: false
+  # First key is primary for `media-proxy keygen`; all listed keys are accepted for rotation.
+  master_secrets:
+    - "${MASTER_SECRET}"
+    # - "${file:/run/secrets/master_secret_prev}"
+  # Revoke entire tenant ("acme") or specific key version ("acme:v1").
+  revoked: []
+  salt: "media-proxy-v2"
+
+# Named pluggable private/configured origins accessed via /s/{source_name}/{path}.
+# Security: allowed_tenants is FAIL-CLOSED (empty = no tenant allowed). Use ["*"] for shared sources.
+sources:
+  # example_r2:
+  #   type: s3
+  #   allowed_tenants: ["acme"]
+  #   bucket: "acme-private-uploads"
+  #   region: "auto"
+  #   endpoint: "https://<account-id>.r2.cloudflarestorage.com"
+  #   access_key_id: "${ACME_R2_ACCESS_KEY}"
+  #   secret_access_key: "${file:/run/secrets/acme_r2_secret}"
+  #   force_path_style: false
+  #
+  # example_http:
+  #   type: http
+  #   allowed_tenants: ["*"]
+  #   base_url: "https://cms.example.com/assets/"
+  #   headers:
+  #     Authorization: "Bearer ${CMS_TOKEN}"
+  #   allow_private_ips: false
+  #
+  # example_fs:
+  #   type: fs
+  #   allowed_tenants: ["acme"]
+  #   root: "/var/lib/media-proxy/media"
+
+# Arbitrary dynamic public HTTP URLs accessed via /u/{b64url} or /plain/{https://...}.
+dynamic_urls:
+  enabled: true
+  allowed_hosts: [] # empty = any public host; supports globs like "*.cloudfront.net"
+  blocked_hosts: []
+  max_redirects: 3
+  max_source_bytes: "50MiB"
+  connect_timeout: "3s"
+  header_timeout: "5s"
+  total_timeout: "15s"
+  strip_presign_params: true # strips X-Amz-*/X-Goog-* query params from cache keys
+  allow_private_ips: false
+
+cache:
+  l1:
+    enabled: true
+    dir: "/tmp/media-proxy-cache"
+    max_size: "10GiB"
+    ttl: "720h"
+    sweep_interval: "5m"
+    # Minimum age before cache hits refresh mtime (avoids disk write IOPS on hot hits).
+    touch_interval: "30m"
+    # In-memory byte cap for tiny metadata JSON responses (zero disk/S3 syscalls on hits).
+    metadata_mem_size: "32MiB"
+  l2:
+    enabled: false
+    type: s3
+    bucket: "media-proxy-cache"
+    region: "auto"
+    endpoint: "https://<account-id>.r2.cloudflarestorage.com"
+    access_key_id: "${CACHE_R2_ACCESS_KEY:-}"
+    secret_access_key: "${CACHE_R2_SECRET_KEY:-}"
+    force_path_style: false
+    prefix: "v2"
+    cache_originals: false # keep false when primary origins are already S3/R2
+    async_write_workers: 8
+    async_write_queue: 256
+    timeout: "10s"
+  revalidation:
+    ttl: "1h"
+    stale_while_revalidate: true
+
+processing:
+  concurrency: 8
+  per_tenant_concurrency: 4
+  per_origin_fetch_limit: 16
+  vips_concurrency: 1
+  go_mem_limit: "1GiB"
+  max_input_pixels: 100000000
+  max_output_pixels: 25000000
+  max_dpi: 300
+  max_animation_frames: 150
+  async_avif: true
+  strip_metadata: true
+  never_larger_than_original: true
+  defaults:
+    jpeg_quality: 82
+    webp_quality: 80
+    webp_effort: 3
+    avif_quality: 75
+    avif_effort: 2
