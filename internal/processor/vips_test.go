@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blesswinsamuel/media-proxy/internal/config"
@@ -36,6 +39,64 @@ func makePNG(w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
+func makeAnimatedGIF(frames, w, h int) []byte {
+	palette := color.Palette{
+		color.RGBA{R: 255, G: 0, B: 0, A: 255},
+		color.RGBA{R: 0, G: 255, B: 0, A: 255},
+		color.RGBA{R: 0, G: 0, B: 255, A: 255},
+	}
+	g := &gif.GIF{}
+	for i := range frames {
+		img := image.NewPaletted(image.Rect(0, 0, w, h), palette)
+		idx := uint8(i % len(palette))
+		for y := range h {
+			for x := range w {
+				img.SetColorIndex(x, y, idx)
+			}
+		}
+		g.Image = append(g.Image, img)
+		g.Delay = append(g.Delay, 10)
+	}
+	var buf bytes.Buffer
+	_ = gif.EncodeAll(&buf, g)
+	return buf.Bytes()
+}
+
+func makeMultiPagePDF(numPages, widthPt, heightPt int) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+
+	totalObjs := 2 + numPages
+	offsets := make([]int, totalObjs+1)
+
+	offsets[1] = buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+	var kids strings.Builder
+	for i := range numPages {
+		if i > 0 {
+			kids.WriteByte(' ')
+		}
+		fmt.Fprintf(&kids, "%d 0 R", 3+i)
+	}
+	offsets[2] = buf.Len()
+	fmt.Fprintf(&buf, "2 0 obj\n<< /Type /Pages /Kids [%s] /Count %d >>\nendobj\n", kids.String(), numPages)
+
+	for i := range numPages {
+		id := 3 + i
+		offsets[id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] >>\nendobj\n", id, widthPt, heightPt)
+	}
+
+	xrefPos := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", totalObjs+1)
+	for id := 1; id <= totalObjs; id++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[id])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", totalObjs+1, xrefPos)
+	return buf.Bytes()
+}
+
 func boolPtr(b bool) *bool { return &b }
 
 func TestVipsProcessor_Transform(t *testing.T) {
@@ -47,6 +108,8 @@ func TestVipsProcessor_Transform(t *testing.T) {
 	smallPNG := makePNG(50, 50, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	wmPNG := makePNG(40, 20, color.RGBA{R: 255, G: 255, B: 255, A: 200})
 	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50"/></svg>`)
+	pdfBytes := makeMultiPagePDF(24, 612, 792)
+	animGIF := makeAnimatedGIF(3, 60, 40)
 
 	tests := []struct {
 		name      string
@@ -58,6 +121,9 @@ func TestVipsProcessor_Transform(t *testing.T) {
 		wantCT    string
 		wantW     int
 		wantH     int
+		wantMaxW  int
+		wantMaxH  int
+		wantPages int
 		wantMaxB  int
 		wantBytes []byte
 		wantErr   error
@@ -193,6 +259,66 @@ func TestVipsProcessor_Transform(t *testing.T) {
 			ops:      request.TransformOps{Width: 200, Height: 200, Fit: "contain", Format: "png", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
 			wantErr:  ErrOutputTooLarge,
 		},
+		{
+			name:      "24-page pdf page=1 dpi=300 webp loads single page",
+			src:       SourceInput{Data: pdfBytes},
+			ops:       request.TransformOps{Page: 1, DPI: 300, Fit: "scale-down", Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/webp,*/*",
+			wantFmt:   "webp",
+			wantW:     2550,
+			wantH:     3300,
+			wantPages: 1,
+		},
+		{
+			name:      "24-page pdf page=2 dpi=300 avif loads single page",
+			src:       SourceInput{Data: pdfBytes},
+			ops:       request.TransformOps{Page: 2, DPI: 300, Fit: "scale-down", Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/avif,image/webp,*/*",
+			wantFmt:   "avif",
+			wantW:     2550,
+			wantH:     3300,
+			wantPages: 1,
+		},
+		{
+			name:      "24-page pdf thumbnail scale-down single page",
+			src:       SourceInput{Data: pdfBytes},
+			ops:       request.TransformOps{Width: 300, Height: 450, Fit: "scale-down", Page: 1, DPI: 200, Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/webp,*/*",
+			wantFmt:   "webp",
+			wantW:     300,
+			wantMaxH:  450,
+			wantPages: 1,
+		},
+		{
+			name:      "24-page pdf without page param renders only page 1",
+			src:       SourceInput{Data: pdfBytes},
+			ops:       request.TransformOps{Width: 300, Fit: "scale-down", Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/webp,*/*",
+			wantFmt:   "webp",
+			wantW:     300,
+			wantMaxH:  450,
+			wantPages: 1,
+		},
+		{
+			name:      "animated gif preserves frames by default",
+			src:       SourceInput{Data: animGIF},
+			ops:       request.TransformOps{Fit: "scale-down", Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/avif,image/webp,*/*",
+			wantFmt:   "webp",
+			wantW:     60,
+			wantH:     120, // libvips toilet-roll height: 3 frames * 40px
+			wantPages: 3,
+		},
+		{
+			name:      "animated gif with page=1 renders single static frame",
+			src:       SourceInput{Data: animGIF},
+			ops:       request.TransformOps{Page: 1, Fit: "scale-down", Format: "auto", DPR: 1, Brightness: 1, Contrast: 1, Saturation: 1},
+			accept:    "image/avif,image/webp,*/*",
+			wantFmt:   "avif",
+			wantW:     60,
+			wantH:     40,
+			wantPages: 1,
+		},
 	}
 
 	for _, tc := range tests {
@@ -224,6 +350,25 @@ func TestVipsProcessor_Transform(t *testing.T) {
 			if tc.wantH > 0 && res.OutputHeight != tc.wantH {
 				t.Fatalf("expected height %d, got %d", tc.wantH, res.OutputHeight)
 			}
+			if tc.wantMaxW > 0 && res.OutputWidth > tc.wantMaxW {
+				t.Fatalf("expected width <= %d, got %d", tc.wantMaxW, res.OutputWidth)
+			}
+			if tc.wantMaxH > 0 && res.OutputHeight > tc.wantMaxH {
+				t.Fatalf("expected height <= %d, got %d", tc.wantMaxH, res.OutputHeight)
+			}
+			if tc.wantPages > 0 {
+				ip := vips.NewImportParams()
+				ip.NumPages.Set(-1)
+				dec, decErr := vips.LoadImageFromBuffer(res.Data, ip)
+				if decErr != nil {
+					t.Fatalf("decode output for pages check: %v", decErr)
+				}
+				gotPages := dec.Pages()
+				dec.Close()
+				if gotPages != tc.wantPages {
+					t.Fatalf("expected %d output pages/frames, got %d", tc.wantPages, gotPages)
+				}
+			}
 			if tc.wantMaxB > 0 && len(res.Data) > tc.wantMaxB {
 				t.Fatalf("expected output <= %d bytes, got %d", tc.wantMaxB, len(res.Data))
 			}
@@ -239,29 +384,72 @@ func TestVipsProcessor_Metadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pdfBytes := makeMultiPagePDF(24, 612, 792)
+	animGIF := makeAnimatedGIF(3, 60, 40)
 	p := NewVipsProcessor(config.DefaultConfig().Processing)
 
 	tests := []struct {
 		name             string
+		data             []byte
 		ops              request.MetaOps
+		wantFmt          string
+		wantW            int
+		wantH            int
+		wantPages        int
+		wantAnimated     bool
 		wantPlaceholders bool
 	}{
-		{name: "basic metadata only", ops: request.MetaOps{}, wantPlaceholders: false},
+		{name: "basic metadata only", data: jpgBytes, ops: request.MetaOps{}, wantFmt: "jpeg", wantPages: 1},
 		{
 			name:             "single-pass placeholders and palette",
+			data:             jpgBytes,
 			ops:              request.MetaOps{ThumbHash: true, BlurHash: true, PotatoWebp: true, Palette: true},
+			wantFmt:          "jpeg",
+			wantPages:        1,
 			wantPlaceholders: true,
+		},
+		{
+			name:         "24-page pdf metadata reports pages=24 animated=false",
+			data:         pdfBytes,
+			ops:          request.MetaOps{DPI: 300, Page: 1},
+			wantFmt:      "pdf",
+			wantW:        2550,
+			wantH:        3300,
+			wantPages:    24,
+			wantAnimated: false,
+		},
+		{
+			name:         "animated gif metadata reports pages=3 animated=true",
+			data:         animGIF,
+			ops:          request.MetaOps{},
+			wantFmt:      "gif",
+			wantW:        60,
+			wantH:        40,
+			wantPages:    3,
+			wantAnimated: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			meta, err := p.Metadata(context.Background(), SourceInput{Data: jpgBytes}, tc.ops)
+			meta, err := p.Metadata(context.Background(), SourceInput{Data: tc.data}, tc.ops)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if meta.Width <= 0 || meta.Height <= 0 || meta.Format != "jpeg" {
+			if meta.Width <= 0 || meta.Height <= 0 || meta.Format != tc.wantFmt {
 				t.Fatalf("unexpected basic metadata: %+v", meta)
+			}
+			if tc.wantW > 0 && meta.Width != tc.wantW {
+				t.Fatalf("width=%d, want %d", meta.Width, tc.wantW)
+			}
+			if tc.wantH > 0 && meta.Height != tc.wantH {
+				t.Fatalf("height=%d, want %d", meta.Height, tc.wantH)
+			}
+			if tc.wantPages > 0 && meta.Pages != tc.wantPages {
+				t.Fatalf("pages=%d, want %d", meta.Pages, tc.wantPages)
+			}
+			if meta.Animated != tc.wantAnimated {
+				t.Fatalf("animated=%v, want %v", meta.Animated, tc.wantAnimated)
 			}
 			hasAll := meta.Thumbhash != "" && meta.Blurhash != "" && meta.PotatoWebp != "" && len(meta.Palette) > 0
 			if hasAll != tc.wantPlaceholders {

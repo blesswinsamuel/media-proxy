@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -151,26 +152,63 @@ func (p *VipsProcessor) checkOutputPixels(w, h int) error {
 	return nil
 }
 
-func isSVGSource(src SourceInput) bool {
-	var head [512]byte
-	var n int
+func readSourceHead(src SourceInput, buf []byte) int {
 	if src.FilePath != "" {
 		f, err := os.Open(src.FilePath)
 		if err != nil {
-			return false
+			return 0
 		}
-		n, _ = io.ReadFull(f, head[:])
+		n, _ := io.ReadFull(f, buf)
 		_ = f.Close()
-	} else {
-		n = min(len(head), len(src.Data))
-		copy(head[:n], src.Data[:n])
+		return n
 	}
+	n := min(len(buf), len(src.Data))
+	copy(buf[:n], src.Data[:n])
+	return n
+}
+
+func isSVGSource(src SourceInput) bool {
+	var head [512]byte
+	n := readSourceHead(src, head[:])
 	ct := http.DetectContentType(head[:n])
 	if ct == "text/xml; charset=utf-8" || ct == "text/plain; charset=utf-8" {
 		s := strings.ToLower(string(head[:n]))
 		return strings.Contains(s, "<svg")
 	}
 	return false
+}
+
+// isAnimatableSource reports whether src's magic bytes indicate an image
+// format that supports frame-based animation in libvips (excluding PDF/TIFF).
+func isAnimatableSource(src SourceInput) bool {
+	var head [32]byte
+	n := readSourceHead(src, head[:])
+	h := head[:n]
+	if n >= 6 && (bytes.HasPrefix(h, []byte("GIF87a")) || bytes.HasPrefix(h, []byte("GIF89a"))) {
+		return true
+	}
+	if n >= 12 && bytes.HasPrefix(h, []byte("RIFF")) && bytes.Equal(h[8:12], []byte("WEBP")) {
+		return true
+	}
+	if (n >= 2 && h[0] == 0xff && h[1] == 0x0a) || (n >= 12 && bytes.HasPrefix(h, []byte{0x00, 0x00, 0x00, 0x0c, 'J', 'X', 'L', ' ', 0x0d, 0x0a, 0x87, 0x0a})) {
+		return true
+	}
+	if n >= 12 && bytes.Equal(h[4:8], []byte("ftyp")) {
+		brand := string(h[8:12])
+		if brand == "avis" || brand == "msf1" {
+			return true
+		}
+	}
+	return false
+}
+
+func isAnimatableFormat(format string) bool {
+	switch format {
+	case "gif", "webp", "jxl", "avif", "heif":
+		return true
+	default:
+		return false
+	}
 }
 
 func readSourceBytes(src SourceInput) ([]byte, error) {
@@ -208,7 +246,7 @@ func (p *VipsProcessor) buildImportParams(page, dpi int, animated bool, randomAc
 	if page > 0 {
 		ip.Page.Set(page - 1)
 	}
-	if animated {
+	if animated && page <= 0 {
 		ip.NumPages.Set(-1)
 	}
 	return ip
@@ -286,7 +324,7 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 	keepFlags := parseForeignKeep(ops.Keep)
 	keepICC := keepFlags&(vips.ForeignKeepIcc|vips.ForeignKeepAll) != 0
 
-	wantAnim := ops.Anim == nil || *ops.Anim
+	wantAnim := (ops.Anim == nil || *ops.Anim) && ops.Page == 0 && isAnimatableSource(src)
 	canShrinkOnLoad := (ops.Width > 0 || ops.Height > 0) &&
 		ops.Crop == nil && ops.Trim == nil && ops.Rotate == 0 && ops.FocalPoint == nil &&
 		ops.Flip == "" && ops.Pixelate == 0 && ops.Pad == nil &&
@@ -314,16 +352,16 @@ func (p *VipsProcessor) Transform(ctx context.Context, src SourceInput, ops requ
 		return nil, err
 	}
 
-	pages := img.Pages()
-	if pages > 1 && wantAnim && p.cfg.MaxAnimationFrames > 0 && pages > p.cfg.MaxAnimationFrames {
-		return nil, fmt.Errorf("%w: %d > %d", ErrTooManyFrames, pages, p.cfg.MaxAnimationFrames)
-	}
-	animated := pages > 1 && wantAnim && ops.Page == 0
-
 	inputFormat := vips.ImageTypes[img.Format()]
 	if inputFormat == "" {
 		inputFormat = "unknown"
 	}
+
+	pages := img.Pages()
+	if pages > 1 && wantAnim && isAnimatableFormat(inputFormat) && p.cfg.MaxAnimationFrames > 0 && pages > p.cfg.MaxAnimationFrames {
+		return nil, fmt.Errorf("%w: %d > %d", ErrTooManyFrames, pages, p.cfg.MaxAnimationFrames)
+	}
+	animated := pages > 1 && wantAnim && ops.Page == 0 && isAnimatableFormat(inputFormat)
 
 	_ = img.AutoRotate()
 
@@ -1058,13 +1096,14 @@ func (p *VipsProcessor) Metadata(ctx context.Context, src SourceInput, ops reque
 	if h > 0 {
 		ar = math.Round(float64(w)/float64(h)*10000) / 10000
 	}
+	format := vips.ImageTypes[img.Format()]
 	res := &MetadataResult{
 		Width:       w,
 		Height:      h,
 		Pages:       pages,
-		Format:      vips.ImageTypes[img.Format()],
+		Format:      format,
 		HasAlpha:    img.HasAlpha(),
-		Animated:    pages > 1,
+		Animated:    pages > 1 && isAnimatableFormat(format),
 		AspectRatio: ar,
 	}
 
