@@ -1,4 +1,4 @@
-// Package mediaproxy provides a zero-dependency Go signing client for media-proxy v2.
+// Package mediaproxy provides a zero-dependency Go signing client for media-proxy.
 package mediaproxy
 
 import (

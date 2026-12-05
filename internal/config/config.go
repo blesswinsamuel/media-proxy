@@ -226,7 +226,7 @@ func DefaultConfig() *Config {
 			ServerTiming: true,
 		},
 		Auth: AuthConfig{
-			Salt: "media-proxy-v2",
+			Salt: "media-proxy",
 		},
 		Sources: make(map[string]SourceConfig),
 		DynamicURLs: DynamicURLsConfig{
@@ -251,7 +251,7 @@ func DefaultConfig() *Config {
 			L2: L2CacheConfig{
 				Type:              "s3",
 				Region:            "auto",
-				Prefix:            "v2",
+				Prefix:            "cache",
 				AsyncWriteWorkers: 8,
 				AsyncWriteQueue:   256,
 				Timeout:           Duration{10 * time.Second},
@@ -350,7 +350,7 @@ func (c *Config) Validate() error {
 		}
 	}
 	if c.Auth.Salt == "" {
-		c.Auth.Salt = "media-proxy-v2"
+		c.Auth.Salt = "media-proxy"
 	}
 
 	for name, src := range c.Sources {

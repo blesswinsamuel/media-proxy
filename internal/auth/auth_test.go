@@ -6,95 +6,154 @@ import (
 	"time"
 )
 
-func TestAuth_SignVerifyAndRotation(t *testing.T) {
+func TestAuthenticator_Verify(t *testing.T) {
 	masterNew := "master-new-secret"
 	masterOld := "master-old-secret"
-	salt := "media-proxy-v2"
-
-	tenantKey := "acme:v1"
+	salt := "media-proxy"
 	rest := "w=400,f=auto/s/uploads/cat.jpg"
 
-	oldSecret, err := DeriveTenantSecret([]byte(masterOld), salt, tenantKey)
+	oldSecret, err := DeriveTenantSecret([]byte(masterOld), salt, "acme:v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sigOld := Sign(oldSecret, tenantKey, rest)
-	if len(sigOld) != 22 {
-		t.Fatalf("expected 22-char unpadded signature, got %d (%q)", len(sigOld), sigOld)
-	}
-
-	newSecret, err := DeriveTenantSecret([]byte(masterNew), salt, tenantKey)
+	newSecret, err := DeriveTenantSecret([]byte(masterNew), salt, "acme:v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sigNew := Sign(newSecret, tenantKey, rest)
+	sigOld := Sign(oldSecret, "acme:v1", rest)
+	sigNew := Sign(newSecret, "acme:v1", rest)
 
-	authBoth := NewAuthenticator([]string{masterNew, masterOld}, salt, nil, false)
-	now := time.Unix(1700000000, 0)
-
-	// Both old and new master secrets verify during rotation.
-	if tenant, err := authBoth.Verify(tenantKey, sigOld, rest, 0, now); err != nil || tenant != "acme" {
-		t.Fatalf("expected old sig to verify for acme, got tenant=%q err=%v", tenant, err)
+	if len(sigNew) != 22 {
+		t.Fatalf("expected 22-char unpadded signature, got %d (%q)", len(sigNew), sigNew)
 	}
-	if tenant, err := authBoth.Verify(tenantKey, sigNew, rest, 0, now); err != nil || tenant != "acme" {
-		t.Fatalf("expected new sig to verify for acme, got tenant=%q err=%v", tenant, err)
-	}
-
-	// Cross-tenant replay fails.
-	if _, err := authBoth.Verify("other:v1", sigNew, rest, 0, now); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("expected ErrInvalidSignature for cross-tenant replay, got %v", err)
-	}
-
-	// Path tampering fails.
-	if _, err := authBoth.Verify(tenantKey, sigNew, "w=999,f=auto/s/uploads/cat.jpg", 0, now); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("expected ErrInvalidSignature for tampered path, got %v", err)
-	}
-}
-
-func TestAuth_RevocationExpiryUnsafe(t *testing.T) {
-	master := "master-secret"
-	salt := "media-proxy-v2"
-	secret, err := DeriveTenantSecret([]byte(master), salt, "acme:v1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rest := "w=400/s/uploads/cat.jpg"
-	sig := Sign(secret, "acme:v1", rest)
 
 	now := time.Unix(1700000100, 0)
 
-	// Expired URL rejected even with valid signature.
-	a := NewAuthenticator([]string{master}, salt, nil, false)
-	if _, err := a.Verify("acme:v1", sig, rest, 1700000100, now); !errors.Is(err, ErrExpired) {
-		t.Fatalf("expected ErrExpired, got %v", err)
-	}
-	if _, err := a.Verify("acme:v1", sig, rest, 1700000200, now); err != nil {
-		t.Fatalf("expected valid non-expired URL, got %v", err)
+	tests := []struct {
+		name        string
+		masters     []string
+		revoked     []string
+		allowUnsafe bool
+		tenantKey   string
+		sig         string
+		restPath    string
+		exp         int64
+		wantTenant  string
+		wantErr     error
+	}{
+		{
+			name:       "valid current master secret",
+			masters:    []string{masterNew, masterOld},
+			tenantKey:  "acme:v1",
+			sig:        sigNew,
+			restPath:   rest,
+			wantTenant: "acme",
+		},
+		{
+			name:       "valid previous master secret during rotation",
+			masters:    []string{masterNew, masterOld},
+			tenantKey:  "acme:v1",
+			sig:        sigOld,
+			restPath:   rest,
+			wantTenant: "acme",
+		},
+		{
+			name:      "cross-tenant replay rejected",
+			masters:   []string{masterNew, masterOld},
+			tenantKey: "other:v1",
+			sig:       sigNew,
+			restPath:  rest,
+			wantErr:   ErrInvalidSignature,
+		},
+		{
+			name:      "tampered path rejected",
+			masters:   []string{masterNew},
+			tenantKey: "acme:v1",
+			sig:       sigNew,
+			restPath:  "w=999,f=auto/s/uploads/cat.jpg",
+			wantErr:   ErrInvalidSignature,
+		},
+		{
+			name:      "expired url rejected",
+			masters:   []string{masterNew},
+			tenantKey: "acme:v1",
+			sig:       sigNew,
+			restPath:  rest,
+			exp:       1700000100,
+			wantErr:   ErrExpired,
+		},
+		{
+			name:       "non-expired url accepted",
+			masters:    []string{masterNew},
+			tenantKey:  "acme:v1",
+			sig:        sigNew,
+			restPath:   rest,
+			exp:        1700000200,
+			wantTenant: "acme",
+		},
+		{
+			name:      "revoked key version rejected",
+			masters:   []string{masterNew},
+			revoked:   []string{"acme:v1"},
+			tenantKey: "acme:v1",
+			sig:       sigNew,
+			restPath:  rest,
+			wantErr:   ErrRevoked,
+		},
+		{
+			name:      "revoked tenant rejected",
+			masters:   []string{masterNew},
+			revoked:   []string{"acme"},
+			tenantKey: "acme:v1",
+			sig:       sigNew,
+			restPath:  rest,
+			wantErr:   ErrRevoked,
+		},
+		{
+			name:        "unsafe signature rejected when disabled",
+			masters:     []string{masterNew},
+			allowUnsafe: false,
+			tenantKey:   "acme:v1",
+			sig:         "unsafe",
+			restPath:    rest,
+			wantErr:     ErrInvalidSignature,
+		},
+		{
+			name:        "unsafe signature accepted when enabled",
+			masters:     []string{masterNew},
+			allowUnsafe: true,
+			tenantKey:   "acme:v1",
+			sig:         "unsafe",
+			restPath:    rest,
+			wantTenant:  "acme",
+		},
+		{
+			name:        "invalid tenant syntax rejected",
+			masters:     []string{masterNew},
+			allowUnsafe: true,
+			tenantKey:   "InvalidUpper",
+			sig:         "unsafe",
+			restPath:    rest,
+			wantErr:     ErrInvalidTenant,
+		},
 	}
 
-	// Revoked key version rejected.
-	aRevKey := NewAuthenticator([]string{master}, salt, []string{"acme:v1"}, false)
-	if _, err := aRevKey.Verify("acme:v1", sig, rest, 0, now); !errors.Is(err, ErrRevoked) {
-		t.Fatalf("expected ErrRevoked for key version, got %v", err)
-	}
-
-	// Revoked whole tenant rejected.
-	aRevTenant := NewAuthenticator([]string{master}, salt, []string{"acme"}, false)
-	if _, err := aRevTenant.Verify("acme:v1", sig, rest, 0, now); !errors.Is(err, ErrRevoked) {
-		t.Fatalf("expected ErrRevoked for tenant, got %v", err)
-	}
-
-	// Unsafe mode allows "unsafe" signature only when enabled.
-	if _, err := a.Verify("acme:v1", "unsafe", rest, 0, now); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("expected ErrInvalidSignature when allow_unsafe=false, got %v", err)
-	}
-	aUnsafe := NewAuthenticator([]string{master}, salt, nil, true)
-	if tenant, err := aUnsafe.Verify("acme:v1", "unsafe", rest, 0, now); err != nil || tenant != "acme" {
-		t.Fatalf("expected unsafe to succeed when enabled, got tenant=%q err=%v", tenant, err)
-	}
-
-	// Invalid tenant key syntax rejected.
-	if _, err := aUnsafe.Verify("InvalidUpper", "unsafe", rest, 0, now); !errors.Is(err, ErrInvalidTenant) {
-		t.Fatalf("expected ErrInvalidTenant, got %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewAuthenticator(tc.masters, salt, tc.revoked, tc.allowUnsafe)
+			tenant, err := a.Verify(tc.tenantKey, tc.sig, tc.restPath, tc.exp, now)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tenant != tc.wantTenant {
+				t.Fatalf("expected tenant %q, got %q", tc.wantTenant, tenant)
+			}
+		})
 	}
 }

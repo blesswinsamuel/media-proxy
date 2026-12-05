@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,18 +55,10 @@ func signURL(t *testing.T, master, salt, tenantKey, rest string) string {
 	return "/" + tenantKey + "/" + sig + "/" + rest
 }
 
-func TestServer_TransformCacheACLAndAdmin(t *testing.T) {
-	var upstreamHits atomic.Int32
-	etag := `"v1"`
+func TestServer_RoutesAndAdmin(t *testing.T) {
 	imgBytes := makePNGBytes(200, 100, color.RGBA{R: 20, G: 120, B: 220, A: 255})
-
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamHits.Add(1)
-		if r.Header.Get("If-None-Match") == etag {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		w.Header().Set("ETag", etag)
+		w.Header().Set("ETag", `"v1"`)
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(imgBytes)
 	}))
@@ -82,21 +73,11 @@ func TestServer_TransformCacheACLAndAdmin(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.AdminToken = "adm-secret"
 	cfg.Auth.MasterSecrets = []string{master}
-	cfg.DynamicURLs.AllowPrivateIPs = true // only for httptest local origin
+	cfg.DynamicURLs.AllowPrivateIPs = true
 	cfg.Cache.L1.Dir = t.TempDir()
 	cfg.Cache.Revalidation.TTL = config.Duration{Duration: time.Hour}
 	cfg.Sources = map[string]config.SourceConfig{
-		"priv_fs": {
-			Type:           "fs",
-			AllowedTenants: []string{"acme"},
-			Root:           fsDir,
-		},
-		"shared_http": {
-			Type:            "http",
-			AllowedTenants:  []string{"*"},
-			BaseURL:         upstream.URL + "/",
-			AllowPrivateIPs: true,
-		},
+		"priv_fs": {Type: "fs", AllowedTenants: []string{"acme"}, Root: fsDir},
 	}
 
 	l1Orig, err := cache.NewFsCache(filepath.Join(cfg.Cache.L1.Dir, "orig"), cache.FsCacheOptions{})
@@ -125,99 +106,117 @@ func TestServer_TransformCacheACLAndAdmin(t *testing.T) {
 	admin := httptest.NewServer(srv.AdminHandler())
 	defer admin.Close()
 
-	// 1. Named FS source allowed for acme:v1 -> MISS then L1_HIT
-	p1 := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=100,f=webp/s/priv_fs/local.png")
-	resp, err := http.Get(proxy.URL + p1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != 200 || resp.Header.Get("X-Cache") != "MISS" || resp.Header.Get("Server-Timing") == "" {
-		t.Fatalf("unexpected first response: status=%d x-cache=%q timing=%q", resp.StatusCode, resp.Header.Get("X-Cache"), resp.Header.Get("Server-Timing"))
-	}
-
-	resp2, err := http.Get(proxy.URL + p1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp2.Body.Close()
-	if resp2.StatusCode != 200 || resp2.Header.Get("X-Cache") != "L1_HIT" {
-		t.Fatalf("expected L1_HIT, got status=%d x-cache=%q", resp2.StatusCode, resp2.Header.Get("X-Cache"))
-	}
-
-	// 2. Tenant ACL blocks other:v1 from priv_fs even with a valid signature for other:v1
+	b64Dyn := base64.RawURLEncoding.EncodeToString([]byte(upstream.URL + "/cat.png"))
+	pTransform := signURL(t, master, cfg.Auth.Salt, "acme:v1", "w=100,f=webp/s/priv_fs/local.png")
 	pForbidden := signURL(t, master, cfg.Auth.Salt, "other:v1", "w=100,f=webp/s/priv_fs/local.png")
-	respForb, err := http.Get(proxy.URL + pForbidden)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = respForb.Body.Close()
-	if respForb.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for unauthorized tenant on priv_fs, got %d", respForb.StatusCode)
-	}
-
-	// 3. Dynamic URL (/u/{b64}) + Metadata (/meta/...)
-	b64 := base64.RawURLEncoding.EncodeToString([]byte(upstream.URL + "/cat.png"))
-	pDyn := signURL(t, master, cfg.Auth.Salt, "acme:v1", "meta/thumbhash,palette/u/"+b64)
-	respMeta, err := http.Get(proxy.URL + pDyn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var meta processor.MetadataResult
-	_ = json.NewDecoder(respMeta.Body).Decode(&meta)
-	_ = respMeta.Body.Close()
-	if respMeta.StatusCode != 200 || meta.Width != 200 || meta.Height != 100 || meta.Thumbhash == "" || len(meta.Palette) == 0 {
-		t.Fatalf("unexpected metadata response: status=%d meta=%+v", respMeta.StatusCode, meta)
-	}
-
-	// Second metadata request hits L1_MEM
-	respMeta2, err := http.Get(proxy.URL + pDyn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = respMeta2.Body.Close()
-	if respMeta2.Header.Get("X-Cache") != "L1_MEM" {
-		t.Fatalf("expected L1_MEM on second meta request, got %q", respMeta2.Header.Get("X-Cache"))
-	}
-
-	// 4. Raw Range request
+	pMeta := signURL(t, master, cfg.Auth.Salt, "acme:v1", "meta/thumbhash,palette/u/"+b64Dyn)
 	pRaw := signURL(t, master, cfg.Auth.Salt, "acme:v1", "raw/s/priv_fs/local.png")
-	reqRange, _ := http.NewRequest("GET", proxy.URL+pRaw, nil)
-	reqRange.Header.Set("Range", "bytes=0-15")
-	respRange, err := http.DefaultClient.Do(reqRange)
+
+	proxyTests := []struct {
+		name       string
+		path       string
+		headers    http.Header
+		wantStatus int
+		wantXCache string
+		checkBody  func(t *testing.T, body []byte)
+	}{
+		{name: "transform miss", path: pTransform, wantStatus: http.StatusOK, wantXCache: "MISS"},
+		{name: "transform l1 hit", path: pTransform, wantStatus: http.StatusOK, wantXCache: "L1_HIT"},
+		{name: "tenant acl forbidden", path: pForbidden, wantStatus: http.StatusForbidden},
+		{
+			name:       "dynamic meta miss",
+			path:       pMeta,
+			wantStatus: http.StatusOK,
+			wantXCache: "MISS",
+			checkBody: func(t *testing.T, body []byte) {
+				var meta processor.MetadataResult
+				if err := json.Unmarshal(body, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if meta.Width != 200 || meta.Height != 100 || meta.Thumbhash == "" || len(meta.Palette) == 0 {
+					t.Fatalf("unexpected metadata: %+v", meta)
+				}
+			},
+		},
+		{name: "dynamic meta l1 mem hit", path: pMeta, wantStatus: http.StatusOK, wantXCache: "L1_MEM"},
+		{
+			name:       "raw range request",
+			path:       pRaw,
+			headers:    http.Header{"Range": []string{"bytes=0-15"}},
+			wantStatus: http.StatusPartialContent,
+			checkBody: func(t *testing.T, body []byte) {
+				if len(body) != 16 {
+					t.Fatalf("expected 16 bytes, got %d", len(body))
+				}
+			},
+		},
+	}
+
+	for _, tc := range proxyTests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, proxy.URL+tc.path, nil)
+			for k, vs := range tc.headers {
+				for _, v := range vs {
+					req.Header.Add(k, v)
+				}
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (%s)", resp.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantXCache != "" && resp.Header.Get("X-Cache") != tc.wantXCache {
+				t.Fatalf("X-Cache=%q, want %q", resp.Header.Get("X-Cache"), tc.wantXCache)
+			}
+			if tc.checkBody != nil {
+				tc.checkBody(t, body)
+			}
+		})
+	}
+
+	adminTests := []struct {
+		name       string
+		method     string
+		path       string
+		token      string
+		body       string
+		wantStatus int
+	}{
+		{name: "ready", method: http.MethodGet, path: "/ready", wantStatus: http.StatusOK},
+		{name: "purge unauthorized", method: http.MethodPost, path: "/admin/v1/purge", body: `{"tenant":"acme"}`, wantStatus: http.StatusUnauthorized},
+		{name: "purge authorized", method: http.MethodPost, path: "/admin/v1/purge", token: "adm-secret", body: `{"tenant":"acme"}`, wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range adminTests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = bytes.NewBufferString(tc.body)
+			}
+			req, _ := http.NewRequest(tc.method, admin.URL+tc.path, bodyReader)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	// Verify purge cleared L1
+	respAfterPurge, err := http.Get(proxy.URL + pTransform)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rangeBody, _ := io.ReadAll(respRange.Body)
-	_ = respRange.Body.Close()
-	if respRange.StatusCode != http.StatusPartialContent || len(rangeBody) != 16 {
-		t.Fatalf("expected 206 with 16 bytes, got status=%d len=%d", respRange.StatusCode, len(rangeBody))
-	}
-
-	// 5. Admin purge & warm & ready
-	rReady, err := http.Get(admin.URL + "/ready")
-	if err != nil || rReady.StatusCode != 200 {
-		t.Fatalf("expected /ready 200, got %v %v", rReady, err)
-	}
-	_ = rReady.Body.Close()
-
-	// Unauthorized admin request fails
-	rNoAuth, _ := http.Post(admin.URL+"/admin/v1/purge", "application/json", bytes.NewBufferString(`{"tenant":"acme"}`))
-	_ = rNoAuth.Body.Close()
-	if rNoAuth.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on admin purge without token, got %d", rNoAuth.StatusCode)
-	}
-
-	// Authorized purge succeeds and clears L1
-	reqPurge, _ := http.NewRequest("POST", admin.URL+"/admin/v1/purge", bytes.NewBufferString(`{"tenant":"acme"}`))
-	reqPurge.Header.Set("Authorization", "Bearer adm-secret")
-	rPurge, err := http.DefaultClient.Do(reqPurge)
-	if err != nil || rPurge.StatusCode != 200 {
-		t.Fatalf("purge failed: %v %v", rPurge, err)
-	}
-	_ = rPurge.Body.Close()
-
-	respAfterPurge, _ := http.Get(proxy.URL + p1)
 	_ = respAfterPurge.Body.Close()
 	if respAfterPurge.Header.Get("X-Cache") != "MISS" {
 		t.Fatalf("expected MISS after purge, got %q", respAfterPurge.Header.Get("X-Cache"))

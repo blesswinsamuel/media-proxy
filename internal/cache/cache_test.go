@@ -151,7 +151,7 @@ func TestTieredCache_L1AndL2BackfillAndPurge(t *testing.T) {
 	mock := newMemS3API()
 	l2 := NewS3CacheWithClient(config.L2CacheConfig{
 		Bucket:            "cache-bkt",
-		Prefix:            "v2",
+		Prefix:            "cache",
 		AsyncWriteWorkers: 2,
 		AsyncWriteQueue:   16,
 	}, mock, nil)
@@ -169,7 +169,7 @@ func TestTieredCache_L1AndL2BackfillAndPurge(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		mock.mu.Lock()
-		_, ok := mock.objs["v2/"+key]
+		_, ok := mock.objs["cache/"+key]
 		mock.mu.Unlock()
 		if ok {
 			break

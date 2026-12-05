@@ -2,7 +2,7 @@ version: 3
 
 tasks:
   start:
-    desc: Run media-proxy v2 locally using config.yaml
+    desc: Run media-proxy locally using config.yaml
     cmds:
       - nix develop -c go run . serve --config {{ .CONFIG | default "config.yaml" }}
 

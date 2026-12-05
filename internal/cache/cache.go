@@ -41,7 +41,7 @@ type Entry struct {
 	FilePath string // Non-empty for L1 disk entries so libvips can read directly from disk.
 }
 
-// Cache defines the context-aware v2 cache contract.
+// Cache defines the context-aware cache contract.
 type Cache interface {
 	Open(ctx context.Context, key string) (*Entry, error)
 	Put(ctx context.Context, key string, data []byte, meta EntryMeta) error

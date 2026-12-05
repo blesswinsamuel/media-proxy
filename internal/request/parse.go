@@ -48,7 +48,7 @@ type ParsedRequest struct {
 	CacheKey    string
 }
 
-// Parse parses an incoming v2 HTTP request directly from its raw URL path and
+// Parse parses an incoming HTTP request directly from its raw URL path and
 // query string without normalizing double-slashes (preserving plain/https://...).
 func Parse(r *http.Request) (*ParsedRequest, error) {
 	escapedPath := r.URL.EscapedPath()

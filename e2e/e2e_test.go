@@ -222,7 +222,7 @@ cache:
 	l2Mock := newMockL2S3()
 	l2 := cache.NewS3CacheWithClient(config.L2CacheConfig{
 		Bucket:            "cache",
-		Prefix:            "v2",
+		Prefix:            "cache",
 		AsyncWriteWorkers: 2,
 		AsyncWriteQueue:   32,
 	}, l2Mock, nil)
@@ -244,26 +244,99 @@ cache:
 	admin := httptest.NewServer(srv.AdminHandler())
 	defer admin.Close()
 
-	// Derive tenant keys via HKDF and use sdk/go
-	acmeSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy-v2", "acme:v1")
+	acmeSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy", "acme:v1")
 	acmeClient, _ := mediaproxy.NewClient(proxy.URL, "acme:v1", auth.FormatSecret(acmeSec))
 
-	betaSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy-v2", "beta:v1")
+	betaSec, _ := auth.DeriveTenantSecret([]byte(masterSecret), "media-proxy", "beta:v1")
 	betaClient, _ := mediaproxy.NewClient(proxy.URL, "beta:v1", auth.FormatSecret(betaSec))
 
-	// 1. Transform named FS source + L1 hit + L2 backfill after L1 clear
-	u1 := acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=160,h=160,fit=cover,fp=0.2x0.8,f=webp")
-	r1, err := http.Get(u1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b1, _ := io.ReadAll(r1.Body)
-	_ = r1.Body.Close()
-	if r1.StatusCode != 200 || r1.Header.Get("X-Cache") != "MISS" || r1.Header.Get("Content-Type") != "image/webp" || len(b1) == 0 {
-		t.Fatalf("unexpected u1 response: status=%d xcache=%q ct=%q len=%d", r1.StatusCode, r1.Header.Get("X-Cache"), r1.Header.Get("Content-Type"), len(b1))
+	uCover := acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=160,h=160,fit=cover,fp=0.2x0.8,f=webp")
+
+	tests := []struct {
+		name       string
+		url        string
+		accept     string
+		wantStatus int
+		wantCT     string
+		wantXCache string
+		checkBody  func(t *testing.T, body []byte)
+	}{
+		{
+			name:       "fs focal-point cover transform miss",
+			url:        uCover,
+			wantStatus: http.StatusOK,
+			wantCT:     "image/webp",
+			wantXCache: "MISS",
+		},
+		{
+			name:       "opaque auto fallback to jpeg",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=100,f=auto"),
+			accept:     "*/*",
+			wantStatus: http.StatusOK,
+			wantCT:     "image/jpeg",
+		},
+		{
+			name:       "alpha auto fallback to png",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("cms", "alpha.png"), "w=100,f=auto"),
+			accept:     "*/*",
+			wantStatus: http.StatusOK,
+			wantCT:     "image/png",
+		},
+		{
+			name:       "dynamic url single-pass metadata",
+			url:        acmeClient.MetaURL(mediaproxy.DynamicURL(upstream.URL+"/photo.jpg"), "thumbhash,blurhash,potatowebp,palette"),
+			wantStatus: http.StatusOK,
+			wantCT:     "application/json",
+			checkBody: func(t *testing.T, body []byte) {
+				var mr processor.MetadataResult
+				if err := json.Unmarshal(body, &mr); err != nil {
+					t.Fatal(err)
+				}
+				if mr.Width != 400 || mr.Height != 300 || mr.Thumbhash == "" || mr.Blurhash == "" || mr.PotatoWebp == "" || len(mr.Palette) == 0 {
+					t.Fatalf("unexpected metadata: %+v", mr)
+				}
+			},
+		},
+		{
+			name:       "tenant acl blocks unauthorized tenant",
+			url:        betaClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100"),
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "expired url rejected",
+			url:        acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100,exp=1000"),
+			wantStatus: http.StatusForbidden,
+		},
 	}
 
-	// Wait for L2 async upload, delete L1 derived, verify L2_HIT
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, tc.url, nil)
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status=%d, want %d (%s)", resp.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantCT != "" && resp.Header.Get("Content-Type") != tc.wantCT {
+				t.Fatalf("Content-Type=%q, want %q", resp.Header.Get("Content-Type"), tc.wantCT)
+			}
+			if tc.wantXCache != "" && resp.Header.Get("X-Cache") != tc.wantXCache {
+				t.Fatalf("X-Cache=%q, want %q", resp.Header.Get("X-Cache"), tc.wantXCache)
+			}
+			if tc.checkBody != nil {
+				tc.checkBody(t, body)
+			}
+		})
+	}
+
+	// Verify L2 backfill after L1 clear
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		l2Mock.mu.Lock()
@@ -275,60 +348,16 @@ cache:
 		time.Sleep(10 * time.Millisecond)
 	}
 	_, _ = l1Der.DeletePrefix(context.Background(), "acme/")
-	r2, err := http.Get(u1)
+	rL2, err := http.Get(uCover)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = r2.Body.Close()
-	if r2.StatusCode != 200 || r2.Header.Get("X-Cache") != "L2_HIT" {
-		t.Fatalf("expected L2_HIT after clearing L1 derived, got status=%d xcache=%q", r2.StatusCode, r2.Header.Get("X-Cache"))
+	_ = rL2.Body.Close()
+	if rL2.StatusCode != 200 || rL2.Header.Get("X-Cache") != "L2_HIT" {
+		t.Fatalf("expected L2_HIT after clearing L1 derived, got status=%d xcache=%q", rL2.StatusCode, rL2.Header.Get("X-Cache"))
 	}
 
-	// 2. Smart auto-format fallback on Accept: */* (opaque->jpeg, alpha->png)
-	reqOpaque, _ := http.NewRequest("GET", acmeClient.TransformURL(mediaproxy.NamedSource("cms", "photo.jpg"), "w=100,f=auto"), nil)
-	reqOpaque.Header.Set("Accept", "*/*")
-	respOp, _ := http.DefaultClient.Do(reqOpaque)
-	_ = respOp.Body.Close()
-	if respOp.Header.Get("Content-Type") != "image/jpeg" {
-		t.Fatalf("expected jpeg fallback for opaque image, got %q", respOp.Header.Get("Content-Type"))
-	}
-
-	reqAlpha, _ := http.NewRequest("GET", acmeClient.TransformURL(mediaproxy.NamedSource("cms", "alpha.png"), "w=100,f=auto"), nil)
-	reqAlpha.Header.Set("Accept", "*/*")
-	respAl, _ := http.DefaultClient.Do(reqAlpha)
-	_ = respAl.Body.Close()
-	if respAl.Header.Get("Content-Type") != "image/png" {
-		t.Fatalf("expected png fallback for alpha image, got %q", respAl.Header.Get("Content-Type"))
-	}
-
-	// 3. Dynamic URL (/u/ and /plain/) + metadata
-	dynMeta := acmeClient.MetaURL(mediaproxy.DynamicURL(upstream.URL+"/photo.jpg"), "thumbhash,blurhash,potatowebp,palette")
-	rMeta, err := http.Get(dynMeta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mr processor.MetadataResult
-	_ = json.NewDecoder(rMeta.Body).Decode(&mr)
-	_ = rMeta.Body.Close()
-	if rMeta.StatusCode != 200 || mr.Width != 400 || mr.Height != 300 || mr.Thumbhash == "" || mr.Blurhash == "" || mr.PotatoWebp == "" || len(mr.Palette) == 0 {
-		t.Fatalf("unexpected dynamic metadata: status=%d mr=%+v", rMeta.StatusCode, mr)
-	}
-
-	// 4. Tenant ACL isolation: beta:v1 cannot access acme-only "uploads"
-	rBeta, _ := http.Get(betaClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100"))
-	_ = rBeta.Body.Close()
-	if rBeta.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for beta accessing acme-only source, got %d", rBeta.StatusCode)
-	}
-
-	// 5. Expired URL rejected
-	rExp, _ := http.Get(acmeClient.TransformURL(mediaproxy.NamedSource("uploads", "hero.jpg"), "w=100,exp=1000"))
-	_ = rExp.Body.Close()
-	if rExp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for expired URL, got %d", rExp.StatusCode)
-	}
-
-	// 6. Warm endpoint
+	// Warm endpoint
 	warmReq, _ := http.NewRequest("POST", admin.URL+"/admin/v1/warm", bytes.NewBufferString(`{"tenant_key":"acme:v1","source":"s/uploads/hero.jpg","ops":["w=64,f=webp"]}`))
 	warmReq.Header.Set("Authorization", "Bearer "+adminToken)
 	rWarm, err := http.DefaultClient.Do(warmReq)
@@ -337,7 +366,7 @@ cache:
 	}
 	_ = rWarm.Body.Close()
 
-	// 7. Live config reload revoking acme:v1
+	// Live config reload revoking acme:v1
 	writeCfg(`"acme:v1"`)
 	relReq, _ := http.NewRequest("POST", admin.URL+"/admin/v1/reload", nil)
 	relReq.Header.Set("Authorization", "Bearer "+adminToken)
@@ -347,7 +376,7 @@ cache:
 	}
 	_ = rRel.Body.Close()
 
-	rRevoked, _ := http.Get(u1)
+	rRevoked, _ := http.Get(uCover)
 	_ = rRevoked.Body.Close()
 	if rRevoked.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 immediately after revoking acme:v1 via reload, got %d", rRevoked.StatusCode)

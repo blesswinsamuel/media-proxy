@@ -48,7 +48,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `media-proxy v2
+	fmt.Fprintln(os.Stderr, `media-proxy
 
 Usage:
   media-proxy [serve] --config config.yaml
@@ -166,7 +166,7 @@ func runKeygen(args []string) {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath(), "path to YAML config file")
 	masterFlag := fs.String("master-secret", "", "master secret (overrides --config)")
-	saltFlag := fs.String("salt", "media-proxy-v2", "HKDF salt (used with --master-secret)")
+	saltFlag := fs.String("salt", "media-proxy", "HKDF salt (used with --master-secret)")
 	tenant := fs.String("tenant", "", "tenant identifier (lowercase alphanumeric, - or _)")
 	version := fs.String("version", "v1", "key version suffix (optional)")
 	_ = fs.Parse(args)

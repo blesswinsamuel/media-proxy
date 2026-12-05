@@ -91,7 +91,7 @@ func NewAuthenticator(masterSecrets []string, salt string, revoked []string, all
 		}
 	}
 	if salt == "" {
-		salt = "media-proxy-v2"
+		salt = "media-proxy"
 	}
 	rev := make(map[string]struct{}, len(revoked))
 	for _, r := range revoked {

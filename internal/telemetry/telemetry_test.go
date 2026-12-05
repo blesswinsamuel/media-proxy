@@ -3,7 +3,6 @@ package telemetry
 import (
 	"bytes"
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +10,33 @@ import (
 	"github.com/rs/zerolog"
 )
 
-func TestTelemetry(t *testing.T) {
+func TestRedactURL(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "redacts presign and token query params",
+			in:   "https://s3.example.com/a.jpg?X-Amz-Signature=deadbeef&v=2&token=xyz",
+			want: "https://s3.example.com/a.jpg?X-Amz-Signature=REDACTED&token=REDACTED&v=2",
+		},
+		{
+			name: "leaves clean urls unchanged",
+			in:   "https://cdn.example.com/a.jpg?w=400&v=1",
+			want: "https://cdn.example.com/a.jpg?w=400&v=1",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RedactURL(tc.in); got != tc.want {
+				t.Fatalf("RedactURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTelemetry_MetricsTimingAndAccessLog(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := NewMetrics(reg)
 	m.RequestsTotal.WithLabelValues("acme", "transform", "2xx", "L1_HIT").Inc()
@@ -21,11 +46,6 @@ func TestTelemetry(t *testing.T) {
 	st.Add("l2", "", 21500*time.Microsecond)
 	if got := st.Header(); got != `cache;desc="l2_hit", l2;dur=21.50` {
 		t.Fatalf("unexpected Server-Timing header: %q", got)
-	}
-
-	redacted := RedactURL("https://s3.example.com/a.jpg?X-Amz-Signature=deadbeef&v=2&token=xyz")
-	if strings.Contains(redacted, "deadbeef") || strings.Contains(redacted, "xyz") || !strings.Contains(redacted, "v=2") {
-		t.Fatalf("unexpected redacted URL: %q", redacted)
 	}
 
 	var logBuf bytes.Buffer

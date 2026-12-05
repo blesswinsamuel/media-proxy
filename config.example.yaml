@@ -1,4 +1,4 @@
-# media-proxy v2 configuration
+# media-proxy configuration
 # Any string value supports placeholder interpolation:
 #   ${ENV_VAR}             - required environment variable
 #   ${ENV_VAR:-default}    - environment variable with default fallback
@@ -23,7 +23,7 @@ auth:
     # - "${file:/run/secrets/master_secret_prev}"
   # Revoke entire tenant ("acme") or specific key version ("acme:v1").
   revoked: []
-  salt: "media-proxy-v2"
+  salt: "media-proxy"
 
 # Named pluggable private/configured origins accessed via /s/{source_name}/{path}.
 # Security: allowed_tenants is FAIL-CLOSED (empty = no tenant allowed). Use ["*"] for shared sources.
@@ -84,7 +84,7 @@ cache:
     access_key_id: "${CACHE_R2_ACCESS_KEY:-}"
     secret_access_key: "${CACHE_R2_SECRET_KEY:-}"
     force_path_style: false
-    prefix: "v2"
+    prefix: "cache"
     cache_originals: false # keep false when primary origins are already S3/R2
     async_write_workers: 8
     async_write_queue: 256

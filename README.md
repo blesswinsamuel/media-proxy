@@ -1,4 +1,4 @@
-# media-proxy v2
+# media-proxy
 
 A high-performance, zero-DB multi-tenant media transformation proxy powered by [libvips](https://www.libvips.org/). Supports pluggable private origins (S3/R2, HTTP, local filesystem), SSRF-hardened arbitrary dynamic HTTP URLs, HKDF-SHA256 per-tenant URL signing, two-tier caching (local NVMe L1 + async S3/R2 L2), PDF rasterization, single-pass placeholder/palette metadata, and wide-event observability.
 

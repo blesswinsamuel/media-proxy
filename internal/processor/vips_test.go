@@ -3,6 +3,7 @@ package processor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -35,119 +36,156 @@ func makePNG(w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
-func TestVipsProcessor_TransformsAndAutoFormat(t *testing.T) {
-	p := NewVipsProcessor(config.DefaultConfig().Processing)
-	ctx := context.Background()
-
-	// Opaque JPEG loaded from testdata
+func TestVipsProcessor_Transform(t *testing.T) {
 	jpgBytes, err := os.ReadFile(filepath.Join("testdata", "christmas-tree.jpg"))
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Smart auto format: opaque source + Accept: */* -> JPEG (not PNG!)
-	res, err := p.Transform(ctx, SourceInput{Data: jpgBytes}, request.TransformOps{
-		Width: 200, Fit: "scale-down", Gravity: "center", Format: "auto", DPR: 1,
-	}, "*/*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Format != "jpeg" || res.OutputWidth != 200 {
-		t.Fatalf("expected jpeg width=200, got format=%s dims=%dx%d", res.Format, res.OutputWidth, res.OutputHeight)
-	}
-
-	// Alpha PNG + Accept: */* -> PNG
 	alphaPNG := makePNG(120, 80, color.RGBA{R: 255, G: 0, B: 0, A: 128})
-	resAlpha, err := p.Transform(ctx, SourceInput{Data: alphaPNG}, request.TransformOps{
-		Fit: "scale-down", Format: "auto", DPR: 1,
-	}, "*/*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resAlpha.Format != "png" {
-		t.Fatalf("expected png fallback for alpha image, got %s", resAlpha.Format)
+	smallPNG := makePNG(50, 50, color.RGBA{R: 1, G: 2, B: 3, A: 255})
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50"/></svg>`)
+
+	tests := []struct {
+		name      string
+		maxOutPx  int64
+		input     []byte
+		ops       request.TransformOps
+		accept    string
+		wantFmt   string
+		wantCT    string
+		wantW     int
+		wantH     int
+		wantBytes []byte
+		wantErr   error
+	}{
+		{
+			name:    "opaque auto fallback chooses jpeg",
+			input:   jpgBytes,
+			ops:     request.TransformOps{Width: 200, Fit: "scale-down", Gravity: "center", Format: "auto", DPR: 1},
+			accept:  "*/*",
+			wantFmt: "jpeg",
+			wantW:   200,
+		},
+		{
+			name:    "alpha auto fallback chooses png",
+			input:   alphaPNG,
+			ops:     request.TransformOps{Fit: "scale-down", Format: "auto", DPR: 1},
+			accept:  "*/*",
+			wantFmt: "png",
+			wantW:   120,
+			wantH:   80,
+		},
+		{
+			name:    "focal point cover crop",
+			input:   jpgBytes,
+			ops:     request.TransformOps{Width: 150, Height: 150, Fit: "cover", FocalPoint: &request.FocalPoint{X: 0.2, Y: 0.8}, Format: "webp", DPR: 1},
+			wantFmt: "webp",
+			wantW:   150,
+			wantH:   150,
+		},
+		{
+			name:    "pad fit with background color",
+			input:   alphaPNG,
+			ops:     request.TransformOps{Width: 200, Height: 200, Fit: "pad", Background: &request.RGBA{R: 10, G: 20, B: 30, A: 255}, Format: "png", DPR: 1},
+			wantFmt: "png",
+			wantW:   200,
+			wantH:   200,
+		},
+		{
+			name:    "scale-down never upscales",
+			input:   alphaPNG,
+			ops:     request.TransformOps{Width: 500, Fit: "scale-down", Format: "png", DPR: 1},
+			wantFmt: "png",
+			wantW:   120,
+			wantH:   80,
+		},
+		{
+			name:      "svg raw passthrough",
+			input:     svgBytes,
+			ops:       request.TransformOps{Fit: "scale-down", Format: "auto", DPR: 1},
+			accept:    "image/webp",
+			wantFmt:   "svg",
+			wantCT:    "image/svg+xml",
+			wantBytes: svgBytes,
+		},
+		{
+			name:     "max_output_pixels guard",
+			maxOutPx: 10000,
+			input:    smallPNG,
+			ops:      request.TransformOps{Width: 200, Height: 200, Fit: "contain", Format: "png", DPR: 1},
+			wantErr:  ErrOutputTooLarge,
+		},
 	}
 
-	// Focal-point cover crop
-	resFP, err := p.Transform(ctx, SourceInput{Data: jpgBytes}, request.TransformOps{
-		Width: 150, Height: 150, Fit: "cover", FocalPoint: &request.FocalPoint{X: 0.2, Y: 0.8}, Format: "webp", DPR: 1,
-	}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resFP.OutputWidth != 150 || resFP.OutputHeight != 150 || resFP.Format != "webp" {
-		t.Fatalf("expected 150x150 webp, got %dx%d %s", resFP.OutputWidth, resFP.OutputHeight, resFP.Format)
-	}
-
-	// Pad fit with background color
-	resPad, err := p.Transform(ctx, SourceInput{Data: alphaPNG}, request.TransformOps{
-		Width: 200, Height: 200, Fit: "pad", Background: &request.RGBA{R: 10, G: 20, B: 30, A: 255}, Format: "png", DPR: 1,
-	}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resPad.OutputWidth != 200 || resPad.OutputHeight != 200 {
-		t.Fatalf("expected 200x200 padded output, got %dx%d", resPad.OutputWidth, resPad.OutputHeight)
-	}
-
-	// scale-down never upscales
-	resNoUp, err := p.Transform(ctx, SourceInput{Data: alphaPNG}, request.TransformOps{
-		Width: 500, Fit: "scale-down", Format: "png", DPR: 1,
-	}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resNoUp.OutputWidth != 120 || resNoUp.OutputHeight != 80 {
-		t.Fatalf("expected scale-down to keep 120x80, got %dx%d", resNoUp.OutputWidth, resNoUp.OutputHeight)
-	}
-
-	// SVG raw passthrough
-	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50"/></svg>`)
-	resSVG, err := p.Transform(ctx, SourceInput{Data: svg}, request.TransformOps{Fit: "scale-down", Format: "auto", DPR: 1}, "image/webp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resSVG.ContentType != "image/svg+xml" || !bytes.Equal(resSVG.Data, svg) {
-		t.Fatalf("expected raw SVG passthrough, got ct=%s", resSVG.ContentType)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig().Processing
+			if tc.maxOutPx > 0 {
+				cfg.MaxOutputPixels = tc.maxOutPx
+			}
+			p := NewVipsProcessor(cfg)
+			res, err := p.Transform(context.Background(), SourceInput{Data: tc.input}, tc.ops, tc.accept)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("expected error %v, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantFmt != "" && res.Format != tc.wantFmt {
+				t.Fatalf("expected format %q, got %q", tc.wantFmt, res.Format)
+			}
+			if tc.wantCT != "" && res.ContentType != tc.wantCT {
+				t.Fatalf("expected content-type %q, got %q", tc.wantCT, res.ContentType)
+			}
+			if tc.wantW > 0 && res.OutputWidth != tc.wantW {
+				t.Fatalf("expected width %d, got %d", tc.wantW, res.OutputWidth)
+			}
+			if tc.wantH > 0 && res.OutputHeight != tc.wantH {
+				t.Fatalf("expected height %d, got %d", tc.wantH, res.OutputHeight)
+			}
+			if tc.wantBytes != nil && !bytes.Equal(res.Data, tc.wantBytes) {
+				t.Fatalf("expected exact passthrough bytes")
+			}
+		})
 	}
 }
 
-func TestVipsProcessor_SinglePassMetadataAndPalette(t *testing.T) {
-	p := NewVipsProcessor(config.DefaultConfig().Processing)
-	ctx := context.Background()
-
+func TestVipsProcessor_Metadata(t *testing.T) {
 	jpgBytes, err := os.ReadFile(filepath.Join("testdata", "christmas-tree.jpg"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	p := NewVipsProcessor(config.DefaultConfig().Processing)
 
-	meta, err := p.Metadata(ctx, SourceInput{Data: jpgBytes}, request.MetaOps{
-		ThumbHash:  true,
-		BlurHash:   true,
-		PotatoWebp: true,
-		Palette:    true,
-	})
-	if err != nil {
-		t.Fatal(err)
+	tests := []struct {
+		name             string
+		ops              request.MetaOps
+		wantPlaceholders bool
+	}{
+		{name: "basic metadata only", ops: request.MetaOps{}, wantPlaceholders: false},
+		{
+			name: "single-pass placeholders and palette",
+			ops:  request.MetaOps{ThumbHash: true, BlurHash: true, PotatoWebp: true, Palette: true},
+			wantPlaceholders: true,
+		},
 	}
-	if meta.Width <= 0 || meta.Height <= 0 || meta.Format != "jpeg" {
-		t.Fatalf("unexpected basic metadata: %+v", meta)
-	}
-	if meta.Thumbhash == "" || meta.Blurhash == "" || meta.PotatoWebp == "" || len(meta.Palette) == 0 {
-		t.Fatalf("expected all placeholders & palette populated, got %+v", meta)
-	}
-}
 
-func TestVipsProcessor_OutputPixelGuard(t *testing.T) {
-	cfg := config.DefaultConfig().Processing
-	cfg.MaxOutputPixels = 10000
-	p := NewVipsProcessor(cfg)
-
-	small := makePNG(50, 50, color.RGBA{R: 1, G: 2, B: 3, A: 255})
-	_, err := p.Transform(context.Background(), SourceInput{Data: small}, request.TransformOps{
-		Width: 200, Height: 200, Fit: "contain", Format: "png", DPR: 1,
-	}, "")
-	if err == nil {
-		t.Fatal("expected ErrOutputTooLarge")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			meta, err := p.Metadata(context.Background(), SourceInput{Data: jpgBytes}, tc.ops)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if meta.Width <= 0 || meta.Height <= 0 || meta.Format != "jpeg" {
+				t.Fatalf("unexpected basic metadata: %+v", meta)
+			}
+			hasAll := meta.Thumbhash != "" && meta.Blurhash != "" && meta.PotatoWebp != "" && len(meta.Palette) > 0
+			if hasAll != tc.wantPlaceholders {
+				t.Fatalf("placeholders=%v, want %v (meta=%+v)", hasAll, tc.wantPlaceholders, meta)
+			}
+		})
 	}
 }
